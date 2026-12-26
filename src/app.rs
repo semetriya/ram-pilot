@@ -14,10 +14,11 @@ use crate::memory::{self, MemoryStats};
 use crate::processes::{self, ProcessInfo};
 use crate::settings::{self, Settings};
 use crate::single_instance::{self, SingleInstance};
+use crate::theme;
 use crate::tray::{Tray, TrayAction};
 use crate::update::{self, UpdateEvent};
 
-// ── Палитра: нейтральные серые + один акцент (синий) ───────────────────
+// ── Палитра: нейтральные серые + один настраиваемый акцент ─────────────
 const BG: Color32 = Color32::from_rgb(21, 22, 24);
 const SURFACE: Color32 = Color32::from_rgb(32, 34, 38);
 const SURFACE_HOVER: Color32 = Color32::from_rgb(41, 44, 49);
@@ -28,14 +29,12 @@ const TRACK: Color32 = Color32::from_rgb(50, 53, 58);
 const TEXT: Color32 = Color32::from_rgb(230, 233, 237);
 const MUTED: Color32 = Color32::from_rgb(154, 160, 168);
 const DIM: Color32 = Color32::from_rgb(110, 116, 125);
-const ACCENT: Color32 = Color32::from_rgb(72, 132, 232);
-const ACCENT_HOVER: Color32 = Color32::from_rgb(88, 146, 240);
-const ACCENT_ACTIVE: Color32 = Color32::from_rgb(57, 115, 214);
-const ON_ACCENT: Color32 = Color32::from_rgb(248, 250, 252);
 /// Фон окна с включённой прозрачностью.
 const BG_TRANSPARENT: Color32 = Color32::from_rgba_premultiplied(18, 19, 20, 214);
 
 const RADIUS: u8 = 4;
+/// Сторона квадратика готового цвета в настройках.
+const SWATCH_SIZE: f32 = 20.0;
 
 // Окно: одна ширина и высота для всех вкладок, чтобы оно не прыгало.
 pub const WINDOW_WIDTH: f32 = 320.0;
@@ -152,6 +151,8 @@ pub struct RamPilotApp {
     /// Сигналы от повторного запуска: показать окно.
     single_rx: Receiver<()>,
     settings: Settings,
+    /// Цвет меняют перетаскиванием в палитре — сохраняем файл, когда мышь отпущена.
+    accent_unsaved: bool,
     last_auto_clean_at: Option<Instant>,
     autostart_enabled: bool,
     autostart_error: bool,
@@ -174,11 +175,12 @@ pub struct RamPilotApp {
 impl RamPilotApp {
     pub fn new(cc: &eframe::CreationContext<'_>, single: SingleInstance) -> Self {
         let ctx = &cc.egui_ctx;
-        setup_style(ctx);
         update::cleanup_leftovers();
 
         let settings = settings::load();
+        theme::set_accent(settings.accent);
         i18n::set(settings.language);
+        setup_style(ctx);
         // Автозапуск (--autostart) или «Запускать свёрнутой» — окно сразу живёт в трее.
         if autostart::started_hidden() || settings.start_minimized {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -217,12 +219,18 @@ impl RamPilotApp {
             last_clean_auto: false,
             clean_is_auto: false,
             clean_rx: None,
-            tray: Tray::new(ctx.clone(), settings.language, tray_percent),
+            tray: Tray::new(
+                ctx.clone(),
+                settings.language,
+                tray_percent,
+                settings.accent,
+            ),
             exit_requested: false,
             tray_state: None,
             single: Some(single),
             single_rx,
             settings,
+            accent_unsaved: false,
             last_auto_clean_at: None,
             autostart_enabled: autostart::is_enabled(),
             autostart_error: false,
@@ -277,6 +285,7 @@ impl RamPilotApp {
     fn save_settings(&mut self) {
         self.settings.clamp();
         settings::save(&self.settings);
+        self.accent_unsaved = false;
     }
 
     /// Сменить язык на лету: интерфейс, меню трея, подсказка и файл настроек.
@@ -292,6 +301,25 @@ impl RamPilotApp {
         self.tray_state = None;
         self.save_settings();
         self.sync_tray();
+        ctx.request_repaint();
+    }
+
+    /// Сменить основной цвет на лету: интерфейс, иконка трея и настройки.
+    fn set_accent(&mut self, ctx: &egui::Context, accent: [u8; 3]) {
+        if self.settings.accent == accent {
+            return;
+        }
+        self.settings.accent = accent;
+        theme::set_accent(accent);
+        apply_visuals(ctx);
+        if let Some(tray) = &mut self.tray {
+            tray.set_accent(accent);
+        }
+        if ctx.input(|i| i.pointer.any_down()) {
+            self.accent_unsaved = true;
+        } else {
+            self.save_settings();
+        }
         ctx.request_repaint();
     }
 
@@ -364,19 +392,23 @@ impl RamPilotApp {
 
     /// Обновить иконку с процентом и подсказку трея, только если процент изменился.
     fn sync_tray(&mut self) {
-        let Some(tray) = &self.tray else {
+        if self.tray.is_none() {
+            return;
+        }
+        let percent = self.stats.used_percent().round().clamp(0.0, 100.0) as u32;
+        if self.tray_state == Some(percent) {
+            return;
+        }
+        self.tray_state = Some(percent);
+        let Some(tray) = &mut self.tray else {
             return;
         };
-        let percent = self.stats.used_percent().round().clamp(0.0, 100.0) as u32;
-        if self.tray_state != Some(percent) {
-            self.tray_state = Some(percent);
-            tray.set_percent(percent);
-            let text = match i18n::current() {
-                Language::Ru => format!("RAM Pilot — занято {percent}% ОЗУ"),
-                Language::En => format!("RAM Pilot — {percent}% RAM used"),
-            };
-            tray.set_tooltip(&text);
-        }
+        tray.set_percent(percent);
+        let text = match i18n::current() {
+            Language::Ru => format!("RAM Pilot — занято {percent}% ОЗУ"),
+            Language::En => format!("RAM Pilot — {percent}% RAM used"),
+        };
+        tray.set_tooltip(&text);
     }
 
     /// Ручная очистка: через подтверждение, если оно включено в настройках.
@@ -959,7 +991,7 @@ impl RamPilotApp {
         ui.painter().rect_stroke(
             rect,
             radius,
-            Stroke::new(1.0, if focused { ACCENT } else { BORDER }),
+            Stroke::new(1.0, if focused { theme::accent() } else { BORDER }),
             egui::StrokeKind::Inside,
         );
 
@@ -1166,6 +1198,38 @@ impl RamPilotApp {
         });
         if let Some(language) = selected_language {
             self.set_language(ctx, language);
+        }
+
+        ui.add_space(13.0);
+        hline(ui, BORDER);
+        ui.add_space(11.0);
+
+        let mut accent = self.settings.accent;
+        ui.horizontal(|ui| {
+            ui.label(text(tr("Основной цвет", "Accent color"), 11.5, TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(text(theme::hex(accent), 10.5, MUTED));
+            });
+        });
+        ui.add_space(7.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for preset in theme::PRESETS {
+                let selected = accent == preset;
+                if swatch(ui, preset, selected)
+                    .on_hover_text(theme::hex(preset))
+                    .clicked()
+                    && !selected
+                {
+                    accent = preset;
+                }
+            }
+            if let Some(picked) = custom_swatch(ui, accent, !theme::PRESETS.contains(&accent)) {
+                accent = picked;
+            }
+        });
+        if accent != self.settings.accent {
+            self.set_accent(ctx, accent);
         }
 
         ui.add_space(13.0);
@@ -1398,8 +1462,8 @@ impl RamPilotApp {
             ui,
             tr("GitHub программы", "Project GitHub"),
             "semetriya/ram-pilot",
-            ACCENT,
-            ACCENT_HOVER,
+            theme::accent(),
+            theme::accent_hover(),
             true,
         );
         if github.clicked() {
@@ -1427,11 +1491,15 @@ impl RamPilotApp {
             }
             _ => (
                 tr("Проверить наличие обновления", "Check for updates").to_owned(),
-                ACCENT,
+                theme::accent(),
                 true,
             ),
         };
-        let hover_color = if enabled { ACCENT_HOVER } else { value_color };
+        let hover_color = if enabled {
+            theme::accent_hover()
+        } else {
+            value_color
+        };
         let check = action_row(
             ui,
             tr("Обновления", "Updates"),
@@ -1678,6 +1746,10 @@ impl eframe::App for RamPilotApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
         }
 
+        if self.accent_unsaved && !ctx.input(|i| i.pointer.any_down()) {
+            self.save_settings();
+        }
+
         self.maybe_auto_clean(ctx, now);
         self.sync_tray();
 
@@ -1748,37 +1820,7 @@ fn setup_style(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = BG;
-    visuals.window_stroke = Stroke::new(1.0, BORDER_STRONG);
-    visuals.window_corner_radius = CornerRadius::same(6);
-    visuals.menu_corner_radius = CornerRadius::same(4);
-    visuals.extreme_bg_color = SURFACE;
-    visuals.text_edit_bg_color = Some(SURFACE);
-    visuals.faint_bg_color = Color32::from_rgb(37, 39, 44);
-    visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = Color32::from_rgb(48, 86, 150);
-    visuals.selection.stroke = Stroke::new(1.0, TEXT);
-    // В интерфейсе один акцент, поэтому служебные цвета egui тоже нейтральные.
-    visuals.hyperlink_color = ACCENT;
-    visuals.warn_fg_color = TEXT;
-    visuals.error_fg_color = TEXT;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-    visuals.widgets.inactive.bg_fill = SURFACE;
-    visuals.widgets.inactive.weak_bg_fill = SURFACE;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, TEXT);
-    visuals.widgets.hovered.bg_fill = SURFACE_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5, TEXT);
-    visuals.widgets.active.bg_fill = SURFACE_ACTIVE;
-    visuals.widgets.active.weak_bg_fill = SURFACE_ACTIVE;
-    ctx.set_visuals(visuals);
+    apply_visuals(ctx);
 
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(7.0, 4.0);
@@ -1797,6 +1839,45 @@ fn setup_style(ctx: &egui::Context) {
             egui::FontId::new(11.0, egui::FontFamily::Proportional),
         );
     });
+}
+
+/// Применить нейтральную палитру и текущий основной цвет к виджетам egui.
+fn apply_visuals(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG;
+    visuals.window_fill = BG;
+    visuals.window_stroke = Stroke::new(1.0, BORDER_STRONG);
+    visuals.window_corner_radius = CornerRadius::same(6);
+    visuals.menu_corner_radius = CornerRadius::same(4);
+    visuals.extreme_bg_color = SURFACE;
+    visuals.text_edit_bg_color = Some(SURFACE);
+    visuals.faint_bg_color = Color32::from_rgb(37, 39, 44);
+    visuals.override_text_color = Some(TEXT);
+    visuals.selection.bg_fill = theme::accent_selected();
+    visuals.selection.stroke = Stroke::new(1.0, TEXT);
+    // В интерфейсе один акцент, поэтому служебные цвета egui тоже нейтральные.
+    visuals.hyperlink_color = theme::accent();
+    visuals.warn_fg_color = TEXT;
+    visuals.error_fg_color = TEXT;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.inactive.bg_fill = SURFACE;
+    visuals.widgets.inactive.weak_bg_fill = SURFACE;
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(RADIUS);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, TEXT);
+    visuals.widgets.hovered.bg_fill = SURFACE_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(RADIUS);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, theme::accent());
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5, TEXT);
+    visuals.widgets.active.bg_fill = SURFACE_ACTIVE;
+    visuals.widgets.active.weak_bg_fill = SURFACE_ACTIVE;
+    visuals.widgets.active.corner_radius = CornerRadius::same(RADIUS);
+    visuals.widgets.open.corner_radius = CornerRadius::same(RADIUS);
+    ctx.set_visuals(visuals);
 }
 
 fn load_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
@@ -1871,7 +1952,7 @@ fn tab_button(ui: &mut egui::Ui, label: &str, active: bool, width: f32) -> egui:
             egui::pos2(rect.right() - 7.0, rect.bottom()),
         );
         ui.painter()
-            .rect_filled(line, CornerRadius::same(1), ACCENT);
+            .rect_filled(line, CornerRadius::same(1), theme::accent());
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, radius, SURFACE);
     }
@@ -1889,7 +1970,7 @@ fn primary_button_wide(
     width: f32,
     height: f32,
 ) -> egui::Response {
-    let fg = if enabled { ON_ACCENT } else { MUTED };
+    let fg = if enabled { theme::on_accent() } else { MUTED };
     let galley = galley(ui, semi(label, 11.5, fg));
     let sense = if enabled {
         egui::Sense::click()
@@ -1905,11 +1986,11 @@ fn primary_button_wide(
     let fill = if !enabled {
         SURFACE_ACTIVE
     } else if resp.is_pointer_button_down_on() {
-        ACCENT_ACTIVE
+        theme::accent_active()
     } else if resp.hovered() {
-        ACCENT_HOVER
+        theme::accent_hover()
     } else {
-        ACCENT
+        theme::accent()
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(RADIUS), fill);
@@ -1920,7 +2001,7 @@ fn primary_button_wide(
 
 /// Основная кнопка обычного размера (для диалогов).
 fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let fg = if enabled { ON_ACCENT } else { MUTED };
+    let fg = if enabled { theme::on_accent() } else { MUTED };
     let galley = galley(ui, semi(label, 11.5, fg));
     let width = (galley.size().x + 28.0).max(96.0);
     let sense = if enabled {
@@ -1937,11 +2018,11 @@ fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Respon
     let fill = if !enabled {
         SURFACE_ACTIVE
     } else if resp.is_pointer_button_down_on() {
-        ACCENT_ACTIVE
+        theme::accent_active()
     } else if resp.hovered() {
-        ACCENT_HOVER
+        theme::accent_hover()
     } else {
-        ACCENT
+        theme::accent()
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(RADIUS), fill);
@@ -1987,7 +2068,7 @@ fn hotkey_field(
     let color = if !enabled {
         MUTED
     } else if recording {
-        ACCENT
+        theme::accent()
     } else {
         TEXT
     };
@@ -2013,7 +2094,7 @@ fn hotkey_field(
     };
     ui.painter().rect_filled(rect, radius, fill);
     let border = if recording {
-        ACCENT
+        theme::accent()
     } else if enabled && resp.hovered() {
         BORDER_STRONG
     } else {
@@ -2070,6 +2151,102 @@ fn icon_button_x(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     resp
 }
 
+/// Квадратик готового основного цвета; выбранный обведён светлой рамкой.
+fn swatch(ui: &mut egui::Ui, rgb: [u8; 3], selected: bool) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(SWATCH_SIZE, SWATCH_SIZE), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    ui.painter()
+        .rect_filled(rect.shrink(1.0), CornerRadius::same(RADIUS), color);
+    if selected || response.hovered() {
+        let stroke = if selected {
+            Stroke::new(1.5, TEXT)
+        } else {
+            Stroke::new(1.0, MUTED)
+        };
+        ui.painter().rect_stroke(
+            rect.shrink(0.75),
+            CornerRadius::same(RADIUS + 1),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    response
+}
+
+/// Квадратик «свой цвет»: плюс на нейтральном фоне или выбранный цвет.
+/// По клику открывает палитру egui; возвращает новый цвет, если его меняют.
+fn custom_swatch(ui: &mut egui::Ui, accent: [u8; 3], selected: bool) -> Option<[u8; 3]> {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(SWATCH_SIZE, SWATCH_SIZE), egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tr("Свой цвет…", "Custom color…"));
+
+    if selected {
+        ui.painter().rect_filled(
+            rect.shrink(1.0),
+            CornerRadius::same(RADIUS),
+            Color32::from_rgb(accent[0], accent[1], accent[2]),
+        );
+        ui.painter().rect_stroke(
+            rect.shrink(0.75),
+            CornerRadius::same(RADIUS + 1),
+            Stroke::new(1.5, TEXT),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        let fill = if response.hovered() {
+            SURFACE_HOVER
+        } else {
+            SURFACE
+        };
+        ui.painter()
+            .rect_filled(rect.shrink(1.0), CornerRadius::same(RADIUS), fill);
+        ui.painter().rect_stroke(
+            rect.shrink(0.75),
+            CornerRadius::same(RADIUS + 1),
+            Stroke::new(1.0, if response.hovered() { MUTED } else { BORDER }),
+            egui::StrokeKind::Inside,
+        );
+        let center = rect.center();
+        let arm = 3.0;
+        let color = if response.hovered() { TEXT } else { MUTED };
+        let stroke = Stroke::new(1.4, color);
+        ui.painter().line_segment(
+            [
+                egui::pos2(center.x - arm, center.y),
+                egui::pos2(center.x + arm, center.y),
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(center.x, center.y - arm),
+                egui::pos2(center.x, center.y + arm),
+            ],
+            stroke,
+        );
+    }
+
+    let mut picked = None;
+    egui::Popup::menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.spacing_mut().slider_width = 275.0;
+            let mut color = Color32::from_rgb(accent[0], accent[1], accent[2]);
+            if egui::color_picker::color_picker_color32(
+                ui,
+                &mut color,
+                egui::color_picker::Alpha::Opaque,
+            ) {
+                picked = Some([color.r(), color.g(), color.b()]);
+            }
+        });
+    picked
+}
+
 fn chip(ui: &mut egui::Ui, label: &str, active: bool, width: f32) -> egui::Response {
     let color = if active { TEXT } else { MUTED };
     let rich = if active {
@@ -2112,11 +2289,11 @@ fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Respons
     let painter = ui.painter();
     if *checked {
         let fill = if resp.is_pointer_button_down_on() {
-            ACCENT_ACTIVE
+            theme::accent_active()
         } else if resp.hovered() {
-            ACCENT_HOVER
+            theme::accent_hover()
         } else {
-            ACCENT
+            theme::accent()
         };
         painter.rect_filled(box_rect, radius, fill);
         let c = box_rect.center();
@@ -2126,7 +2303,7 @@ fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Respons
                 egui::pos2(c.x - 1.0, c.y + 2.7),
                 egui::pos2(c.x + 3.7, c.y - 2.6),
             ],
-            Stroke::new(1.6, ON_ACCENT),
+            Stroke::new(1.6, theme::on_accent()),
         ));
     } else {
         let fill = if resp.hovered() {
@@ -2320,7 +2497,7 @@ fn progress_bar(ui: &mut egui::Ui, downloaded: u64, total: Option<u64>, width: f
     if fraction > 0.0 {
         let mut fill = rect;
         fill.set_width((rect.width() * fraction).clamp(6.0, rect.width()));
-        ui.painter().rect_filled(fill, radius, ACCENT);
+        ui.painter().rect_filled(fill, radius, theme::accent());
     }
 }
 

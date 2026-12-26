@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::hotkey::Hotkey;
 use crate::i18n::Language;
+use crate::theme;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,6 +28,8 @@ pub struct Settings {
     pub confirm_clean: bool,
     /// Полупрозрачный фон окна.
     pub transparent_background: bool,
+    /// Основной (акцентный) цвет интерфейса и иконки трея.
+    pub accent: [u8; 3],
     /// Горячая клавиша быстрой очистки памяти.
     #[serde(deserialize_with = "hotkey_or_off")]
     pub clean_hotkey: Hotkey,
@@ -49,6 +52,7 @@ impl Default for Settings {
             start_minimized: false,
             confirm_clean: false,
             transparent_background: false,
+            accent: theme::DEFAULT,
             clean_hotkey: Hotkey::OFF,
         }
     }
@@ -113,6 +117,7 @@ mod tests {
         assert!(!s.start_minimized);
         assert!(!s.confirm_clean);
         assert!(!s.transparent_background);
+        assert_eq!(s.accent, theme::DEFAULT);
         assert_eq!(s.clean_hotkey, Hotkey::OFF);
     }
 
@@ -141,7 +146,18 @@ mod tests {
         assert_eq!(s.language, Language::En);
         assert_eq!(s.auto_clean_above_percent, 90);
         assert!(!s.auto_clean);
+        assert_eq!(s.accent, theme::DEFAULT);
         assert_eq!(s.clean_hotkey, Hotkey::OFF);
+    }
+
+    #[test]
+    fn accent_is_saved_and_loaded() {
+        let s: Settings = serde_json::from_str(r#"{"accent": [200, 80, 60]}"#).unwrap();
+        assert_eq!(s.accent, [200, 80, 60]);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""accent":[200,80,60]"#));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.accent, [200, 80, 60]);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::i18n::Language;
+use crate::theme;
 
 /// Логическая сетка иконки 16×16 — столько пикселей занимает иконка в трее при 100% масштабе.
 const ICON_GRID: usize = 16;
@@ -17,10 +18,6 @@ const ICON_GRID: usize = 16;
 const ICON_SCALE: usize = 2;
 /// Размер иконки трея в пикселях.
 const ICON_SIZE: usize = ICON_GRID * ICON_SCALE;
-/// Акцентный цвет RAM Pilot — как у кнопок в окне.
-const ACCENT: [u8; 4] = [72, 132, 232, 255];
-/// Цвет цифр на акценте.
-const ON_ACCENT: [u8; 4] = [248, 250, 252, 255];
 
 /// Что попросил пользователь через трей.
 #[derive(Clone, Copy, Debug)]
@@ -40,12 +37,19 @@ pub struct Tray {
     open: MenuItem,
     clean: MenuItem,
     quit: MenuItem,
+    percent: u32,
+    accent: [u8; 3],
 }
 
 impl Tray {
     /// Создаёт иконку с процентом занятой памяти и меню на выбранном языке.
     /// `None`, если трей создать не удалось — приложение просто продолжит работать без него.
-    pub fn new(egui_ctx: eframe::egui::Context, language: Language, percent: u32) -> Option<Self> {
+    pub fn new(
+        egui_ctx: eframe::egui::Context,
+        language: Language,
+        percent: u32,
+        accent: [u8; 3],
+    ) -> Option<Self> {
         let open = MenuItem::new(
             language.pick("Открыть RAM Pilot", "Open RAM Pilot"),
             true,
@@ -71,7 +75,7 @@ impl Tray {
             ))
             // Левый клик открывает окно, меню — по правому клику.
             .with_menu_on_left_click(false);
-        if let Some(icon) = percent_icon(percent) {
+        if let Some(icon) = percent_icon(percent, accent) {
             builder = builder.with_icon(icon);
         }
         let icon = builder.build().ok()?;
@@ -123,6 +127,8 @@ impl Tray {
             open,
             clean,
             quit,
+            percent,
+            accent,
         })
     }
 
@@ -157,8 +163,22 @@ impl Tray {
     }
 
     /// Показать в иконке трея процент занятой памяти.
-    pub fn set_percent(&self, percent: u32) {
-        if let Some(icon) = percent_icon(percent) {
+    pub fn set_percent(&mut self, percent: u32) {
+        self.percent = percent;
+        self.redraw_icon();
+    }
+
+    /// Перекрасить иконку трея под выбранный основной цвет.
+    pub fn set_accent(&mut self, accent: [u8; 3]) {
+        if self.accent == accent {
+            return;
+        }
+        self.accent = accent;
+        self.redraw_icon();
+    }
+
+    fn redraw_icon(&self) {
+        if let Some(icon) = percent_icon(self.percent, self.accent) {
             let _ = self.icon.set_icon(Some(icon));
         }
     }
@@ -167,24 +187,32 @@ impl Tray {
 /// Ячейка логической сетки: 0 — прозрачно, 1 — фон, 2 — цифры.
 type Grid = [[u8; ICON_GRID]; ICON_GRID];
 
-/// Иконка 32×32: крупные белые цифры процента на акцентной плашке.
-fn percent_icon(percent: u32) -> Option<Icon> {
-    Icon::from_rgba(percent_rgba(percent), ICON_SIZE as u32, ICON_SIZE as u32).ok()
+/// Иконка 32×32: крупные цифры процента на плашке основного цвета.
+fn percent_icon(percent: u32, accent: [u8; 3]) -> Option<Icon> {
+    Icon::from_rgba(
+        percent_rgba(percent, accent),
+        ICON_SIZE as u32,
+        ICON_SIZE as u32,
+    )
+    .ok()
 }
 
 fn percent_label(percent: u32) -> String {
     percent.min(100).to_string()
 }
 
-/// RGBA-пиксели иконки: скруглённая акцентная плашка и число процентов.
-fn percent_rgba(percent: u32) -> Vec<u8> {
+/// RGBA-пиксели иконки: скруглённая плашка основного цвета и число процентов.
+fn percent_rgba(percent: u32, accent: [u8; 3]) -> Vec<u8> {
     let grid = percent_grid(percent);
+    let badge = [accent[0], accent[1], accent[2], 255];
+    let ink = theme::on_accent_rgb(accent);
+    let ink = [ink[0], ink[1], ink[2], 255];
     let mut rgba = vec![0u8; ICON_SIZE * ICON_SIZE * 4];
     for gy in 0..ICON_GRID {
         for gx in 0..ICON_GRID {
             let color = match grid[gy][gx] {
-                1 => ACCENT,
-                2 => ON_ACCENT,
+                1 => badge,
+                2 => ink,
                 _ => [0, 0, 0, 0],
             };
             for sy in 0..ICON_SCALE {
@@ -349,19 +377,44 @@ mod tests {
 
     #[test]
     fn percent_icon_draws_badge_and_differs_by_value() {
-        let icon = percent_rgba(37);
+        let accent = theme::DEFAULT;
+        let icon = percent_rgba(37, accent);
         assert_eq!(icon.len(), ICON_SIZE * ICON_SIZE * 4);
         let pixel = |x: usize, y: usize| {
             let i = (y * ICON_SIZE + x) * 4;
             [icon[i], icon[i + 1], icon[i + 2], icon[i + 3]]
         };
         assert_eq!(pixel(0, 0)[3], 0, "rounded corner stays transparent");
-        assert_eq!(pixel((ICON_GRID / 2) * ICON_SCALE, 0), ACCENT);
-        let text_pixels = icon.chunks_exact(4).filter(|px| *px == ON_ACCENT).count();
+        assert_eq!(
+            pixel((ICON_GRID / 2) * ICON_SCALE, 0),
+            [accent[0], accent[1], accent[2], 255]
+        );
+        let text_pixels = icon
+            .chunks_exact(4)
+            .filter(|px| *px == [248, 250, 252, 255])
+            .count();
         assert!(text_pixels > 0, "digits are drawn");
-        assert_ne!(percent_rgba(37), percent_rgba(38));
-        assert_ne!(percent_rgba(9), percent_rgba(100));
-        assert_eq!(percent_rgba(100), percent_rgba(150));
+        assert_ne!(percent_rgba(37, accent), percent_rgba(38, accent));
+        assert_ne!(percent_rgba(9, accent), percent_rgba(100, accent));
+        assert_eq!(percent_rgba(100, accent), percent_rgba(150, accent));
+    }
+
+    #[test]
+    fn tray_icon_follows_the_chosen_accent() {
+        let blue = percent_rgba(36, [72, 132, 232]);
+        let green = percent_rgba(36, [58, 160, 96]);
+        assert_ne!(blue, green);
+        let badge = |icon: &[u8]| {
+            let i = (36 / 2) * ICON_SIZE * 4;
+            [icon[i], icon[i + 1], icon[i + 2], icon[i + 3]]
+        };
+        assert_eq!(badge(&blue), [72, 132, 232, 255]);
+        assert_eq!(badge(&green), [58, 160, 96, 255]);
+
+        let amber = percent_rgba(36, [255, 214, 64]);
+        assert_eq!(badge(&amber), [255, 214, 64, 255]);
+        assert!(blue.chunks_exact(4).any(|px| px == [248, 250, 252, 255]));
+        assert!(amber.chunks_exact(4).any(|px| px == [18, 19, 20, 255]));
     }
 
     #[test]
@@ -388,7 +441,8 @@ mod tests {
 
     #[test]
     fn percent_icon_is_accepted_by_tray_icon() {
-        assert!(percent_icon(0).is_some());
-        assert!(percent_icon(100).is_some());
+        assert!(percent_icon(0, theme::DEFAULT).is_some());
+        assert!(percent_icon(100, theme::DEFAULT).is_some());
+        assert!(percent_icon(50, [255, 214, 64]).is_some());
     }
 }

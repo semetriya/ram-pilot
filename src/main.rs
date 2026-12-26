@@ -9,6 +9,7 @@ mod memory;
 mod processes;
 mod settings;
 mod single_instance;
+mod theme;
 mod tray;
 mod update;
 
