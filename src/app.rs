@@ -192,12 +192,14 @@ impl RamPilotApp {
                 egui::WindowLevel::AlwaysOnTop,
             ));
         }
+        let stats = memory::collect();
+        let tray_percent = stats.used_percent().round().clamp(0.0, 100.0) as u32;
 
         Self {
             icon: load_icon_texture(ctx),
             page: Page::Memory,
             settings_page: SettingsPage::General,
-            stats: memory::collect(),
+            stats,
             last_stats_at: Instant::now(),
             processes: Vec::new(),
             last_processes_at: None,
@@ -207,7 +209,7 @@ impl RamPilotApp {
             last_clean_auto: false,
             clean_is_auto: false,
             clean_rx: None,
-            tray: Tray::new(ctx.clone(), settings.language),
+            tray: Tray::new(ctx.clone(), settings.language, tray_percent),
             exit_requested: false,
             tray_state: None,
             settings,
@@ -279,7 +281,7 @@ impl RamPilotApp {
         }
         self.tray_state = None;
         self.save_settings();
-        self.sync_tray_tooltip();
+        self.sync_tray();
         ctx.request_repaint();
     }
 
@@ -323,14 +325,15 @@ impl RamPilotApp {
         }
     }
 
-    /// Обновить подсказку трея, только если она изменилась.
-    fn sync_tray_tooltip(&mut self) {
+    /// Обновить иконку с процентом и подсказку трея, только если процент изменился.
+    fn sync_tray(&mut self) {
         let Some(tray) = &self.tray else {
             return;
         };
-        let percent = self.stats.used_percent().round() as u32;
+        let percent = self.stats.used_percent().round().clamp(0.0, 100.0) as u32;
         if self.tray_state != Some(percent) {
             self.tray_state = Some(percent);
+            tray.set_percent(percent);
             let text = match i18n::current() {
                 Language::Ru => format!("RAM Pilot — занято {percent}% ОЗУ"),
                 Language::En => format!("RAM Pilot — {percent}% RAM used"),
@@ -1627,7 +1630,7 @@ impl eframe::App for RamPilotApp {
         }
 
         self.maybe_auto_clean(ctx, now);
-        self.sync_tray_tooltip();
+        self.sync_tray();
 
         if self.page == Page::Processes
             && self

@@ -1,5 +1,5 @@
 # Builds the RAM Pilot installer (dist\ram-pilot-setup-<version>.exe).
-# Usage: powershell -ExecutionPolicy Bypass -File installer\build.ps1 [-Version 0.3.0]
+# Usage: powershell -ExecutionPolicy Bypass -File installer\build.ps1 [-Version 0.3.1]
 # Requires: cargo build --release (target\release\ram-pilot.exe) and Inno Setup 6.
 param(
     [string]$Version = ''
