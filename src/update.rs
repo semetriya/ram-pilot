@@ -24,6 +24,8 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::core::PCWSTR;
 
+use crate::i18n::{self, Language, tr};
+
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/semetriya/ram-pilot/releases/latest";
 /// `WINHTTP_HEADER_NAME_BY_INDEX` из winhttp.h.
@@ -102,7 +104,11 @@ fn run_update(tx: &Sender<UpdateEvent>, ctx: &eframe::egui::Context) {
         Ok(None) => return send(UpdateEvent::NoUpdates),
         Err(detail) => {
             return send(UpdateEvent::Failed {
-                title: "Не удалось проверить обновления".to_owned(),
+                title: tr(
+                    "Не удалось проверить обновления",
+                    "Could not check for updates",
+                )
+                .to_owned(),
                 detail,
             });
         }
@@ -125,7 +131,11 @@ fn run_update(tx: &Sender<UpdateEvent>, ctx: &eframe::egui::Context) {
     });
     if let Err(detail) = result {
         return send(UpdateEvent::Failed {
-            title: "Не удалось скачать обновление".to_owned(),
+            title: tr(
+                "Не удалось скачать обновление",
+                "Could not download the update",
+            )
+            .to_owned(),
             detail,
         });
     }
@@ -139,7 +149,11 @@ fn run_update(tx: &Sender<UpdateEvent>, ctx: &eframe::egui::Context) {
             exe,
         }),
         Err(detail) => send(UpdateEvent::Failed {
-            title: "Не удалось установить обновление".to_owned(),
+            title: tr(
+                "Не удалось установить обновление",
+                "Could not install the update",
+            )
+            .to_owned(),
             detail,
         }),
     }
@@ -162,17 +176,35 @@ pub fn old_exe_path(current: &Path) -> PathBuf {
 /// Заменить текущий exe новой версией и запустить её. Возвращает путь запущенной программы.
 /// Если что-то не вышло до запуска — старый exe возвращается на место.
 pub fn install_update(new_exe: &Path) -> Result<PathBuf, String> {
-    let current = std::env::current_exe()
-        .map_err(|err| format!("Не удалось определить путь к программе: {err}."))?;
+    let current = std::env::current_exe().map_err(|err| {
+        format!(
+            "{} {err}.",
+            tr(
+                "Не удалось определить путь к программе:",
+                "Could not determine the program path:"
+            )
+        )
+    })?;
     let old = old_exe_path(&current);
     let _ = std::fs::remove_file(&old);
     // Запущенный exe можно переименовать, но не перезаписать — поэтому через `.old`.
-    std::fs::rename(&current, &old)
-        .map_err(|err| format!("Не удалось подготовить замену файла программы: {err}."))?;
+    std::fs::rename(&current, &old).map_err(|err| {
+        format!(
+            "{} {err}.",
+            tr(
+                "Не удалось подготовить замену файла программы:",
+                "Could not prepare the program file replacement:"
+            )
+        )
+    })?;
     if let Err(err) = std::fs::copy(new_exe, &current) {
         let _ = std::fs::rename(&old, &current);
         return Err(format!(
-            "Не удалось записать новую версию программы: {err}."
+            "{} {err}.",
+            tr(
+                "Не удалось записать новую версию программы:",
+                "Could not write the new program version:"
+            )
         ));
     }
     match Command::new(&current).spawn() {
@@ -184,7 +216,13 @@ pub fn install_update(new_exe: &Path) -> Result<PathBuf, String> {
             // Новая версия не запустилась — возвращаем старую.
             let _ = std::fs::remove_file(&current);
             let _ = std::fs::rename(&old, &current);
-            Err(format!("Не удалось запустить новую версию: {err}."))
+            Err(format!(
+                "{} {err}.",
+                tr(
+                    "Не удалось запустить новую версию:",
+                    "Could not launch the new version:"
+                )
+            ))
         }
     }
 }
@@ -210,11 +248,23 @@ pub fn prepare_update(
     }
     let extract = work_dir.join("extract");
     let _ = std::fs::remove_dir_all(&extract);
-    std::fs::create_dir_all(&extract)
-        .map_err(|err| format!("Не удалось подготовить папку для распаковки: {err}."))?;
+    std::fs::create_dir_all(&extract).map_err(|err| {
+        format!(
+            "{} {err}.",
+            tr(
+                "Не удалось подготовить папку для распаковки:",
+                "Could not prepare the extraction folder:"
+            )
+        )
+    })?;
     extract_zip(archive, &extract)?;
-    let exe = find_update_exe(&extract)
-        .ok_or_else(|| "В архиве обновления нет ram-pilot.exe.".to_owned())?;
+    let exe = find_update_exe(&extract).ok_or_else(|| {
+        tr(
+            "В архиве обновления нет ram-pilot.exe.",
+            "The update archive does not contain ram-pilot.exe.",
+        )
+        .to_owned()
+    })?;
     verify_pe(&exe)?;
     Ok(exe)
 }
@@ -256,11 +306,23 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|err| format!("Не удалось запустить распаковку архива: {err}."))?;
+        .map_err(|err| {
+            format!(
+                "{} {err}.",
+                tr(
+                    "Не удалось запустить распаковку архива:",
+                    "Could not start archive extraction:"
+                )
+            )
+        })?;
     if output.status.success() {
         Ok(())
     } else {
-        Err("Не удалось распаковать архив обновления.".to_owned())
+        Err(tr(
+            "Не удалось распаковать архив обновления.",
+            "Could not extract the update archive.",
+        )
+        .to_owned())
     }
 }
 
@@ -295,18 +357,45 @@ fn find_update_exe(dir: &Path) -> Option<PathBuf> {
 }
 
 fn verify_pe(path: &Path) -> Result<(), String> {
-    let meta =
-        std::fs::metadata(path).map_err(|_| "Скачанный файл обновления не найден.".to_owned())?;
+    let meta = std::fs::metadata(path).map_err(|_| {
+        tr(
+            "Скачанный файл обновления не найден.",
+            "The downloaded update file was not found.",
+        )
+        .to_owned()
+    })?;
     if meta.len() < 64 * 1024 {
-        return Err("Скачанный файл обновления слишком маленький.".to_owned());
+        return Err(tr(
+            "Скачанный файл обновления слишком маленький.",
+            "The downloaded update file is too small.",
+        )
+        .to_owned());
     }
-    let mut file = std::fs::File::open(path)
-        .map_err(|err| format!("Не удалось открыть файл обновления: {err}."))?;
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        format!(
+            "{} {err}.",
+            tr(
+                "Не удалось открыть файл обновления:",
+                "Could not open the update file:"
+            )
+        )
+    })?;
     let mut magic = [0u8; 2];
-    file.read_exact(&mut magic)
-        .map_err(|err| format!("Не удалось прочитать файл обновления: {err}."))?;
+    file.read_exact(&mut magic).map_err(|err| {
+        format!(
+            "{} {err}.",
+            tr(
+                "Не удалось прочитать файл обновления:",
+                "Could not read the update file:"
+            )
+        )
+    })?;
     if &magic != b"MZ" {
-        return Err("Скачанный файл не похож на программу Windows.".to_owned());
+        return Err(tr(
+            "Скачанный файл не похож на программу Windows.",
+            "The downloaded file does not look like a Windows program.",
+        )
+        .to_owned());
     }
     Ok(())
 }
@@ -322,10 +411,19 @@ pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
         return Ok(None);
     }
     if response.status != 200 {
-        return Err(format!("GitHub ответил кодом {}.", response.status));
+        return Err(format!(
+            "{} {}.",
+            tr("GitHub ответил кодом", "GitHub responded with code"),
+            response.status
+        ));
     }
-    let release: Release = serde_json::from_slice(&response.body)
-        .map_err(|_| "Не удалось разобрать ответ GitHub.".to_owned())?;
+    let release: Release = serde_json::from_slice(&response.body).map_err(|_| {
+        tr(
+            "Не удалось разобрать ответ GitHub.",
+            "Could not parse the GitHub response.",
+        )
+        .to_owned()
+    })?;
     let version = release
         .tag_name
         .trim()
@@ -339,7 +437,10 @@ pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
         .iter()
         .find(|asset| is_windows_asset(&asset.name))
     else {
-        return Err(format!("В релизе v{version} нет файла для Windows."));
+        return Err(match i18n::current() {
+            Language::Ru => format!("В релизе v{version} нет файла для Windows."),
+            Language::En => format!("Release v{version} has no Windows file."),
+        });
     };
     Ok(Some(UpdateInfo {
         version,
@@ -408,14 +509,35 @@ pub fn download(url: &str, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result
         progress(downloaded);
     })?;
     if response.status != 200 {
-        return Err(format!("Сервер отдал файл с кодом {}.", response.status));
+        return Err(format!(
+            "{} {}.",
+            tr(
+                "Сервер отдал файл с кодом",
+                "The server returned the file with code"
+            ),
+            response.status
+        ));
     }
     if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|err| format!("Не удалось создать папку для загрузки: {err}."))?;
+        std::fs::create_dir_all(dir).map_err(|err| {
+            format!(
+                "{} {err}.",
+                tr(
+                    "Не удалось создать папку для загрузки:",
+                    "Could not create the download folder:"
+                )
+            )
+        })?;
     }
-    std::fs::write(dest, &response.body)
-        .map_err(|err| format!("Не удалось сохранить файл обновления: {err}."))?;
+    std::fs::write(dest, &response.body).map_err(|err| {
+        format!(
+            "{} {err}.",
+            tr(
+                "Не удалось сохранить файл обновления:",
+                "Could not save the update file:"
+            )
+        )
+    })?;
     Ok(())
 }
 
@@ -444,20 +566,32 @@ fn wide(text: &str) -> Vec<u16> {
 
 fn last_error(what: &str) -> String {
     let code = unsafe { GetLastError() }.0;
-    format!("{what} (код WinHTTP {code}).")
+    let note = match i18n::current() {
+        Language::Ru => format!("код WinHTTP {code}"),
+        Language::En => format!("WinHTTP code {code}"),
+    };
+    format!("{what} ({note}).")
 }
 
 /// Делит `https://host/path` на хост и путь. Другие схемы не поддерживаем.
 fn split_https(url: &str) -> Result<(String, String), String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| "Ссылка должна начинаться с https://.".to_owned())?;
+    let rest = url.strip_prefix("https://").ok_or_else(|| {
+        tr(
+            "Ссылка должна начинаться с https://.",
+            "The URL must start with https://.",
+        )
+        .to_owned()
+    })?;
     let (host, path) = match rest.find('/') {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, "/"),
     };
     if host.is_empty() {
-        return Err("В ссылке нет адреса сервера.".to_owned());
+        return Err(tr(
+            "В ссылке нет адреса сервера.",
+            "The URL has no server address.",
+        )
+        .to_owned());
     }
     Ok((host.to_owned(), path.to_owned()))
 }
@@ -486,7 +620,10 @@ fn open_session() -> Result<Internet, String> {
         };
     }
     if session.is_null() {
-        return Err(last_error("Не удалось запустить WinHTTP"));
+        return Err(last_error(tr(
+            "Не удалось запустить WinHTTP",
+            "Could not start WinHTTP",
+        )));
     }
     let session = Internet(session);
     for (option, millis) in [
@@ -530,7 +667,10 @@ fn http_get(
             )
         };
         if connect.is_null() {
-            return Err(last_error("Не удалось подключиться к серверу"));
+            return Err(last_error(tr(
+                "Не удалось подключиться к серверу",
+                "Could not connect to the server",
+            )));
         }
         let connect = Internet(connect);
 
@@ -546,15 +686,24 @@ fn http_get(
             )
         };
         if request.is_null() {
-            return Err(last_error("Не удалось создать HTTP-запрос"));
+            return Err(last_error(tr(
+                "Не удалось создать HTTP-запрос",
+                "Could not create the HTTP request",
+            )));
         }
         let request = Internet(request);
 
         if unsafe { WinHttpSendRequest(request.0, Some(headers_slice), None, 0, 0, 0) }.is_err() {
-            return Err(last_error("Не удалось отправить запрос"));
+            return Err(last_error(tr(
+                "Не удалось отправить запрос",
+                "Could not send the request",
+            )));
         }
         if unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }.is_err() {
-            return Err(last_error("Сервер не ответил"));
+            return Err(last_error(tr(
+                "Сервер не ответил",
+                "The server did not respond",
+            )));
         }
 
         let status = query_status(request.0)?;
@@ -565,7 +714,11 @@ fn http_get(
             } else if location.starts_with('/') {
                 format!("https://{host}{location}")
             } else {
-                return Err("Сервер вернул непонятное перенаправление.".to_owned());
+                return Err(tr(
+                    "Сервер вернул непонятное перенаправление.",
+                    "The server returned an invalid redirect.",
+                )
+                .to_owned());
             };
             continue;
         }
@@ -584,7 +737,10 @@ fn http_get(
             }
             .is_err()
             {
-                return Err(last_error("Не удалось прочитать ответ сервера"));
+                return Err(last_error(tr(
+                    "Не удалось прочитать ответ сервера",
+                    "Could not read the server response",
+                )));
             }
             if read == 0 {
                 break;
@@ -595,7 +751,7 @@ fn http_get(
         return Ok(Response { status, body });
     }
 
-    Err("Слишком много перенаправлений.".to_owned())
+    Err(tr("Слишком много перенаправлений.", "Too many redirects.").to_owned())
 }
 
 fn query_status(request: *mut c_void) -> Result<u32, String> {
@@ -612,7 +768,12 @@ fn query_status(request: *mut c_void) -> Result<u32, String> {
             &mut index,
         )
     };
-    result.map_err(|_| last_error("Не удалось узнать статус ответа"))?;
+    result.map_err(|_| {
+        last_error(tr(
+            "Не удалось узнать статус ответа",
+            "Could not read the response status",
+        ))
+    })?;
     Ok(status)
 }
 
@@ -630,7 +791,12 @@ fn query_location(request: *mut c_void) -> Result<String, String> {
             &mut index,
         )
     };
-    result.map_err(|_| last_error("Не удалось прочитать перенаправление"))?;
+    result.map_err(|_| {
+        last_error(tr(
+            "Не удалось прочитать перенаправление",
+            "Could not read the redirect",
+        ))
+    })?;
     // При успехе длина приходит в байтах без завершающего нуля.
     let chars = (len as usize / size_of::<u16>()).min(buf.len());
     let location = String::from_utf16_lossy(&buf[..chars]);

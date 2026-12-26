@@ -18,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP, WM_HOTKEY,
 };
 
+use crate::i18n::Language;
+
 const HOTKEY_ID: i32 = 0x5241;
 const WAKE_MESSAGE: u32 = WM_APP + 1;
 
@@ -50,9 +52,9 @@ impl Hotkey {
     }
 
     /// Подпись для интерфейса: «Ctrl + Alt + M».
-    pub fn label(self) -> String {
+    pub fn label(self, language: Language) -> String {
         if self.is_off() {
-            return "Не назначена".to_owned();
+            return language.pick("Не назначена", "Not assigned").to_owned();
         }
         let mut parts = Vec::with_capacity(4);
         if self.mods & MOD_CONTROL.0 != 0 {
@@ -64,7 +66,7 @@ impl Hotkey {
         if self.mods & MOD_SHIFT.0 != 0 {
             parts.push("Shift".to_owned());
         }
-        parts.push(key_label(self.vk));
+        parts.push(key_label(language, self.vk));
         parts.join(" + ")
     }
 
@@ -224,7 +226,7 @@ fn key_to_vk(key: egui::Key) -> Option<u32> {
 }
 
 /// Виртуальный код Windows → короткая подпись клавиши.
-fn key_label(vk: u32) -> String {
+fn key_label(language: Language, vk: u32) -> String {
     match vk {
         0x08 => "Backspace".to_owned(),
         0x09 => "Tab".to_owned(),
@@ -258,7 +260,7 @@ fn key_label(vk: u32) -> String {
         0xDC => "\\".to_owned(),
         0xDD => "]".to_owned(),
         0xDE => "'".to_owned(),
-        other => format!("Клавиша {other}"),
+        other => format!("{} {other}", language.pick("Клавиша", "Key")),
     }
 }
 
@@ -413,8 +415,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(hotkey.label(), "Ctrl + Alt + M");
-        assert_eq!(Hotkey::OFF.label(), "Не назначена");
+        assert_eq!(hotkey.label(Language::Ru), "Ctrl + Alt + M");
+        assert_eq!(hotkey.label(Language::En), "Ctrl + Alt + M");
+        assert_eq!(Hotkey::OFF.label(Language::Ru), "Не назначена");
+        assert_eq!(Hotkey::OFF.label(Language::En), "Not assigned");
         assert!(Hotkey::OFF.is_off());
     }
 
@@ -423,7 +427,7 @@ mod tests {
         assert!(Hotkey::from_egui(egui::Key::M, &egui::Modifiers::NONE).is_none());
         assert!(Hotkey::from_egui(egui::Key::Escape, &egui::Modifiers::NONE).is_none());
         let f9 = Hotkey::from_egui(egui::Key::F9, &egui::Modifiers::NONE).unwrap();
-        assert_eq!(f9.label(), "F9");
+        assert_eq!(f9.label(Language::En), "F9");
         let digit = Hotkey::from_egui(
             egui::Key::Num5,
             &egui::Modifiers {
@@ -432,6 +436,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(digit.label(), "Shift + 5");
+        assert_eq!(digit.label(Language::Ru), "Shift + 5");
+        assert_eq!(key_label(Language::Ru, 0x99), "Клавиша 153");
+        assert_eq!(key_label(Language::En, 0x99), "Key 153");
     }
 }

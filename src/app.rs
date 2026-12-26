@@ -9,6 +9,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke}
 use crate::autostart;
 use crate::cleaner::{self, CleanReport};
 use crate::hotkey::{self, Hotkey, HotkeyManager};
+use crate::i18n::{self, Language, tr};
 use crate::memory::{self, MemoryStats};
 use crate::processes::{self, ProcessInfo};
 use crate::settings::{self, Settings};
@@ -68,10 +69,10 @@ impl Page {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Memory => "Память",
-            Self::Processes => "Процессы",
-            Self::Settings => "Настройки",
-            Self::About => "О программе",
+            Self::Memory => tr("Память", "Memory"),
+            Self::Processes => tr("Процессы", "Processes"),
+            Self::Settings => tr("Настройки", "Settings"),
+            Self::About => tr("О программе", "About"),
         }
     }
 }
@@ -80,20 +81,20 @@ impl Page {
 enum SettingsPage {
     #[default]
     General,
-    Appearance,
+    Interface,
     Tray,
     Cleaning,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 4] = [Self::General, Self::Appearance, Self::Tray, Self::Cleaning];
+    const ALL: [Self; 4] = [Self::General, Self::Interface, Self::Tray, Self::Cleaning];
 
     fn title(self) -> &'static str {
         match self {
-            Self::General => "Основные",
-            Self::Appearance => "Оформление",
-            Self::Tray => "Трей",
-            Self::Cleaning => "Очистка памяти",
+            Self::General => tr("Основные", "General"),
+            Self::Interface => tr("Интерфейс", "Interface"),
+            Self::Tray => tr("Трей", "Tray"),
+            Self::Cleaning => tr("Очистка памяти", "Memory cleaning"),
         }
     }
 }
@@ -171,6 +172,7 @@ impl RamPilotApp {
         update::cleanup_leftovers();
 
         let settings = settings::load();
+        i18n::set(settings.language);
         // Автозапуск (--autostart) или «Запускать свёрнутой» — окно сразу живёт в трее.
         if autostart::started_hidden() || settings.start_minimized {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -205,7 +207,7 @@ impl RamPilotApp {
             last_clean_auto: false,
             clean_is_auto: false,
             clean_rx: None,
-            tray: Tray::new(ctx.clone()),
+            tray: Tray::new(ctx.clone(), settings.language),
             exit_requested: false,
             tray_state: None,
             settings,
@@ -265,6 +267,22 @@ impl RamPilotApp {
         settings::save(&self.settings);
     }
 
+    /// Сменить язык на лету: интерфейс, меню трея, подсказка и файл настроек.
+    fn set_language(&mut self, ctx: &egui::Context, language: Language) {
+        if self.settings.language == language {
+            return;
+        }
+        self.settings.language = language;
+        i18n::set(language);
+        if let Some(tray) = &self.tray {
+            tray.set_language(language);
+        }
+        self.tray_state = None;
+        self.save_settings();
+        self.sync_tray_tooltip();
+        ctx.request_repaint();
+    }
+
     fn reveal_window(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -313,7 +331,11 @@ impl RamPilotApp {
         let percent = self.stats.used_percent().round() as u32;
         if self.tray_state != Some(percent) {
             self.tray_state = Some(percent);
-            tray.set_tooltip(&format!("RAM Pilot — занято {percent}% ОЗУ"));
+            let text = match i18n::current() {
+                Language::Ru => format!("RAM Pilot — занято {percent}% ОЗУ"),
+                Language::En => format!("RAM Pilot — {percent}% RAM used"),
+            };
+            tray.set_tooltip(&text);
         }
     }
 
@@ -600,10 +622,11 @@ impl RamPilotApp {
                         return;
                     }
                     Err(detail) => {
-                        self.update = UpdateState::Failed {
-                            title: format!("Не удалось установить обновление {version}"),
-                            detail,
+                        let title = match self.settings.language {
+                            Language::Ru => format!("Не удалось установить обновление {version}"),
+                            Language::En => format!("Could not install update {version}"),
                         };
+                        self.update = UpdateState::Failed { title, detail };
                         self.update_modal = true;
                     }
                 },
@@ -616,13 +639,26 @@ impl RamPilotApp {
         if self.update_rx.is_none() && self.update.busy() {
             if disconnected {
                 let title = match self.update {
-                    UpdateState::Checking => "Не удалось проверить обновления",
-                    UpdateState::Installing { .. } => "Не удалось установить обновление",
-                    _ => "Не удалось скачать обновление",
+                    UpdateState::Checking => tr(
+                        "Не удалось проверить обновления",
+                        "Could not check for updates",
+                    ),
+                    UpdateState::Installing { .. } => tr(
+                        "Не удалось установить обновление",
+                        "Could not install the update",
+                    ),
+                    _ => tr(
+                        "Не удалось скачать обновление",
+                        "Could not download the update",
+                    ),
                 };
                 self.update = UpdateState::Failed {
                     title: title.to_owned(),
-                    detail: "Фоновая задача неожиданно завершилась.".to_owned(),
+                    detail: tr(
+                        "Фоновая задача неожиданно завершилась.",
+                        "The background task ended unexpectedly.",
+                    )
+                    .to_owned(),
                 };
                 self.update_modal = true;
             } else {
@@ -672,7 +708,8 @@ impl RamPilotApp {
 
         usage_block(
             ui,
-            "Физическая память",
+            self.settings.language,
+            tr("Физическая память", "Physical memory"),
             stats.total,
             stats.used,
             stats.used_percent(),
@@ -680,7 +717,8 @@ impl RamPilotApp {
         ui.add_space(BLOCK_GAP);
         usage_block(
             ui,
-            "Файл подкачки",
+            self.settings.language,
+            tr("Файл подкачки", "Page file"),
             stats.pagefile_total,
             stats.pagefile_used,
             stats.pagefile_percent(),
@@ -688,7 +726,8 @@ impl RamPilotApp {
         ui.add_space(BLOCK_GAP);
         usage_block(
             ui,
-            "Системный кэш",
+            self.settings.language,
+            tr("Системный кэш", "System cache"),
             stats.cache_total,
             stats.cache_used,
             stats.cache_percent(),
@@ -696,9 +735,9 @@ impl RamPilotApp {
 
         ui.add_space(20.0);
         let label = if self.cleaning {
-            "Чищу…"
+            tr("Чищу…", "Cleaning…")
         } else {
-            "Быстрая очистка"
+            tr("Быстрая очистка", "Quick clean")
         };
         let width = ui.available_width();
         if primary_button_wide(ui, label, !self.cleaning, width, 30.0).clicked() {
@@ -707,9 +746,17 @@ impl RamPilotApp {
 
         ui.add_space(7.0);
         if self.cleaning {
-            ui.label(text("Очищаю рабочие наборы и standby-кэш…", 10.5, MUTED));
+            ui.label(text(
+                tr(
+                    "Очищаю рабочие наборы и standby-кэш…",
+                    "Trimming working sets and clearing the standby cache…",
+                ),
+                10.5,
+                MUTED,
+            ));
         } else if let Some(report) = &self.last_clean {
-            let (message, color) = clean_message(report, self.last_clean_auto);
+            let (message, color) =
+                clean_message(self.settings.language, report, self.last_clean_auto);
             ui.add(egui::Label::new(text(message, 10.5, color)).wrap());
         }
     }
@@ -739,10 +786,10 @@ impl RamPilotApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = col_gap;
             cell(ui, name_w, 17.0, Align::LEFT, |ui| {
-                ui.label(semi("Процесс", 10.0, MUTED));
+                ui.label(semi(tr("Процесс", "Process"), 10.0, MUTED));
             });
             cell(ui, mem_w, 17.0, Align::RIGHT, |ui| {
-                ui.label(semi("Память", 10.0, MUTED));
+                ui.label(semi(tr("Память", "Memory"), 10.0, MUTED));
             });
         });
         ui.add_space(2.0);
@@ -755,11 +802,21 @@ impl RamPilotApp {
         if total == 0 {
             // Пустое состояние: снимок процессов не получился.
             ui.add_space(14.0);
-            ui.label(semi("Не удалось получить список процессов", 11.5, TEXT));
+            ui.label(semi(
+                tr(
+                    "Не удалось получить список процессов",
+                    "Could not get the process list",
+                ),
+                11.5,
+                TEXT,
+            ));
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(text(
-                    "Windows не вернул данные о процессах. Список обновится автоматически.",
+                    tr(
+                        "Windows не вернул данные о процессах. Список обновится автоматически.",
+                        "Windows did not return process data. The list will refresh automatically.",
+                    ),
                     10.5,
                     MUTED,
                 ))
@@ -768,21 +825,26 @@ impl RamPilotApp {
         } else if visible.is_empty() {
             // Пустое состояние: поиск ничего не нашёл.
             ui.add_space(14.0);
-            ui.label(semi("Ничего не найдено", 11.5, TEXT));
+            ui.label(semi(tr("Ничего не найдено", "Nothing found"), 11.5, TEXT));
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(text(
-                    format!(
-                        "По названию «{}» среди процессов ничего нет.",
-                        self.process_query.trim()
-                    ),
+                    match i18n::current() {
+                        Language::Ru => format!(
+                            "По названию «{}» среди процессов ничего нет.",
+                            self.process_query.trim()
+                        ),
+                        Language::En => {
+                            format!("No processes match “{}”.", self.process_query.trim())
+                        }
+                    },
                     10.5,
                     MUTED,
                 ))
                 .wrap(),
             );
             ui.add_space(10.0);
-            if ghost_button(ui, "Сбросить поиск", 22.0).clicked() {
+            if ghost_button(ui, tr("Сбросить поиск", "Clear search"), 22.0).clicked() {
                 self.process_query.clear();
             }
         } else {
@@ -802,7 +864,8 @@ impl RamPilotApp {
                                 .rect_filled(rect, CornerRadius::same(3), SURFACE);
                         }
                         resp.context_menu(|ui| {
-                            if ui.button("Завершить процесс").clicked() {
+                            if ui.button(tr("Завершить процесс", "End process")).clicked()
+                            {
                                 terminate = Some((process.pid, process.name.clone()));
                                 ui.close();
                             }
@@ -817,7 +880,11 @@ impl RamPilotApp {
                             ui.add(egui::Label::new(text(&process.name, 11.5, TEXT)).truncate());
                         });
                         cell(&mut row, mem_w, ROW_HEIGHT, Align::RIGHT, |ui| {
-                            ui.label(semi(fmt_bytes(process.working_set), 11.0, TEXT));
+                            ui.label(semi(
+                                fmt_bytes(self.settings.language, process.working_set),
+                                11.0,
+                                TEXT,
+                            ));
                         });
                     }
                 });
@@ -859,7 +926,11 @@ impl RamPilotApp {
         child.add(
             egui::TextEdit::singleline(&mut self.process_query)
                 .id(search_id)
-                .hint_text(RichText::new("Поиск по названию").size(11.0).color(DIM))
+                .hint_text(
+                    RichText::new(tr("Поиск по названию", "Search by name"))
+                        .size(11.0)
+                        .color(DIM),
+                )
                 .font(egui::TextStyle::Body)
                 .text_color(TEXT)
                 .frame(egui::Frame::NONE)
@@ -934,9 +1005,9 @@ impl RamPilotApp {
         ui.add_space(11.0);
         match self.settings_page {
             SettingsPage::General => self.ui_settings_general(ui),
-            SettingsPage::Appearance => self.ui_settings_appearance(ui),
+            SettingsPage::Interface => self.ui_settings_interface(ui, ctx),
             SettingsPage::Tray => {
-                ui.label(text("Пока что пусто.", 11.0, DIM));
+                ui.label(text(tr("Пока что пусто.", "Nothing here yet."), 11.0, DIM));
             }
             SettingsPage::Cleaning => self.ui_settings_cleaning(ui),
         }
@@ -948,16 +1019,26 @@ impl RamPilotApp {
         changed |= checkbox(
             ui,
             &mut self.settings.always_on_top,
-            "Поверх остальных окон",
+            tr("Поверх остальных окон", "Always on top"),
         )
-        .on_hover_text("Окно RAM Pilot всегда будет выше других окон.")
+        .on_hover_text(tr(
+            "Окно RAM Pilot всегда будет выше других окон.",
+            "Keep the RAM Pilot window above other windows.",
+        ))
         .changed();
         ui.add_space(4.0);
 
         let mut autostart = self.autostart_enabled;
-        if checkbox(ui, &mut autostart, "Запуск при загрузке системы")
-            .on_hover_text("Добавляет RAM Pilot в автозагрузку Windows.")
-            .changed()
+        if checkbox(
+            ui,
+            &mut autostart,
+            tr("Запуск при загрузке системы", "Launch at Windows startup"),
+        )
+        .on_hover_text(tr(
+            "Добавляет RAM Pilot в автозагрузку Windows.",
+            "Adds RAM Pilot to Windows startup.",
+        ))
+        .changed()
         {
             if autostart::set(autostart) {
                 self.autostart_enabled = autostart;
@@ -971,29 +1052,37 @@ impl RamPilotApp {
         changed |= checkbox(
             ui,
             &mut self.settings.start_minimized,
-            "Запускать свёрнутой",
+            tr("Запускать свёрнутой", "Start minimized"),
         )
-        .on_hover_text("При запуске окно не показывается — программа сразу живёт в трее.")
+        .on_hover_text(tr(
+            "При запуске окно не показывается — программа сразу живёт в трее.",
+            "On launch, the window stays hidden and the app starts in the tray.",
+        ))
         .changed();
         ui.add_space(4.0);
 
         changed |= checkbox(
             ui,
             &mut self.settings.confirm_clean,
-            "Спрашивать подтверждение очистки",
+            tr("Спрашивать подтверждение очистки", "Ask before cleaning"),
         )
-        .on_hover_text(
+        .on_hover_text(tr(
             "Перед ручной очисткой памяти (кнопка, трей или горячая клавиша) \
              программа спросит подтверждение.",
-        )
+            "Ask for confirmation before manual memory cleaning (button, tray, or hotkey).",
+        ))
         .changed();
 
         if self.autostart_error {
             ui.add_space(6.0);
             ui.add(
                 egui::Label::new(text(
-                    "Ошибка: не удалось изменить автозапуск. Проверь доступ к реестру \
-                     (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).",
+                    tr(
+                        "Ошибка: не удалось изменить автозапуск. Проверь доступ к реестру \
+                         (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).",
+                        "Error: could not change autostart. Check access to the registry \
+                         (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).",
+                    ),
                     11.0,
                     TEXT,
                 ))
@@ -1001,32 +1090,48 @@ impl RamPilotApp {
             );
         }
 
-        ui.add_space(13.0);
-        hline(ui, BORDER);
-        ui.add_space(11.0);
-
-        ui.horizontal(|ui| {
-            ui.label(text("Язык интерфейса", 11.5, TEXT));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(semi("Русский", 11.0, MUTED));
-            });
-        });
-
         if changed {
             self.save_settings();
         }
     }
 
-    fn ui_settings_appearance(&mut self, ui: &mut egui::Ui) {
+    fn ui_settings_interface(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut selected_language = None;
+        ui.horizontal(|ui| {
+            ui.label(text(
+                tr("Язык интерфейса", "Interface language"),
+                11.5,
+                TEXT,
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for language in Language::ALL.into_iter().rev() {
+                    let active = self.settings.language == language;
+                    if chip(ui, language.label(), active, 62.0).clicked() && !active {
+                        selected_language = Some(language);
+                    }
+                }
+            });
+        });
+        if let Some(language) = selected_language {
+            self.set_language(ctx, language);
+        }
+
+        ui.add_space(13.0);
+        hline(ui, BORDER);
+        ui.add_space(11.0);
+
         let changed = checkbox(
             ui,
             &mut self.settings.transparent_background,
-            "Использовать прозрачный фон",
+            tr("Использовать прозрачный фон", "Use transparent background"),
         )
-        .on_hover_text(
+        .on_hover_text(tr(
             "Фон окна становится полупрозрачным — сквозь него видно рабочий стол. \
              Текст и элементы остаются читаемыми.",
-        )
+            "Makes the window background semi-transparent so the desktop shows through. \
+             Text and controls stay readable.",
+        ))
         .changed();
         if changed {
             self.save_settings();
@@ -1037,7 +1142,7 @@ impl RamPilotApp {
         let mut changed = false;
         let auto_was = self.settings.auto_clean;
 
-        section_title(ui, "Горячие клавиши");
+        section_title(ui, tr("Горячие клавиши", "Hotkeys"));
         ui.add_space(7.0);
         let recording = self.hotkey_recording;
         let shown = if recording {
@@ -1047,20 +1152,20 @@ impl RamPilotApp {
         };
         let can_edit = self.hotkeys.is_some() && self.hotkey_pending.is_none();
         let field_text = if recording {
-            "Нажмите сочетание…".to_owned()
+            tr("Нажмите сочетание…", "Press a shortcut…").to_owned()
         } else {
-            shown.label()
+            shown.label(self.settings.language)
         };
         let (mut start_record, mut cancel_record, mut clear) = (false, false, false);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(text("Очистка памяти:", 11.5, TEXT));
+            ui.label(text(tr("Очистка памяти:", "Clean memory:"), 11.5, TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if recording || !shown.is_off() {
                     let hint = if recording {
-                        "Отмена (Esc)"
+                        tr("Отмена (Esc)", "Cancel (Esc)")
                     } else {
-                        "Убрать сочетание"
+                        tr("Убрать сочетание", "Remove shortcut")
                     };
                     if icon_button_x(ui, can_edit).on_hover_text(hint).clicked() {
                         if recording {
@@ -1073,9 +1178,12 @@ impl RamPilotApp {
                 let field = hotkey_field(ui, &field_text, recording, can_edit, 128.0);
                 if can_edit {
                     let hint = if recording {
-                        "Esc — отмена"
+                        tr("Esc — отмена", "Esc to cancel")
                     } else {
-                        "Нажми, чтобы назначить сочетание клавиш"
+                        tr(
+                            "Нажми, чтобы назначить сочетание клавиш",
+                            "Click to assign a shortcut",
+                        )
                     };
                     if field.on_hover_text(hint).clicked() {
                         if recording {
@@ -1099,8 +1207,12 @@ impl RamPilotApp {
         if self.hotkey_error {
             ui.add(
                 egui::Label::new(text(
-                    "Ошибка: не удалось назначить сочетание — возможно, его уже занимает \
-                     другая программа. Назначь другое.",
+                    tr(
+                        "Ошибка: не удалось назначить сочетание — возможно, его уже занимает \
+                         другая программа. Назначь другое.",
+                        "Error: could not assign the shortcut — another program may already \
+                         be using it. Choose a different one.",
+                    ),
                     11.0,
                     TEXT,
                 ))
@@ -1108,18 +1220,30 @@ impl RamPilotApp {
             );
         } else if self.hotkeys.is_none() {
             ui.label(text(
-                "Ошибка: не удалось запустить обработчик горячих клавиш.",
+                tr(
+                    "Ошибка: не удалось запустить обработчик горячих клавиш.",
+                    "Error: could not start the hotkey listener.",
+                ),
                 11.0,
                 TEXT,
             ));
         } else if recording {
             let (message, color) = if self.hotkey_record_hint {
                 (
-                    "Нужен модификатор: Ctrl, Alt или Shift (или клавиша F1–F24).",
+                    tr(
+                        "Нужен модификатор: Ctrl, Alt или Shift (или клавиша F1–F24).",
+                        "A modifier is required: Ctrl, Alt, or Shift (or an F1–F24 key).",
+                    ),
                     MUTED,
                 )
             } else {
-                ("Нажми сочетание… Esc — отмена.", DIM)
+                (
+                    tr(
+                        "Нажми сочетание… Esc — отмена.",
+                        "Press a shortcut… Esc to cancel.",
+                    ),
+                    DIM,
+                )
             };
             ui.label(text(message, 10.5, color));
         }
@@ -1128,12 +1252,15 @@ impl RamPilotApp {
         hline(ui, BORDER);
         ui.add_space(11.0);
 
-        section_title(ui, "Автоочистка");
+        section_title(ui, tr("Автоочистка", "Auto-clean"));
         ui.add_space(7.0);
         changed |= checkbox(
             ui,
             &mut self.settings.auto_clean,
-            "Чистить при занятости выше",
+            tr(
+                "Чистить при занятости выше",
+                "Clean when memory usage exceeds",
+            ),
         )
         .changed();
         ui.add_space(3.0);
@@ -1150,7 +1277,7 @@ impl RamPilotApp {
                     .changed();
             });
             ui.label(text(
-                "занятой ОЗУ",
+                tr("занятой ОЗУ", "of RAM used"),
                 11.0,
                 if self.settings.auto_clean { MUTED } else { DIM },
             ));
@@ -1186,7 +1313,14 @@ impl RamPilotApp {
                 ui.label(bold("RAM Pilot", 18.0, TEXT));
                 ui.add_space(1.0);
                 ui.label(text(
-                    format!("Версия {} · лицензия MIT", env!("CARGO_PKG_VERSION")),
+                    match i18n::current() {
+                        Language::Ru => {
+                            format!("Версия {} · лицензия MIT", env!("CARGO_PKG_VERSION"))
+                        }
+                        Language::En => {
+                            format!("Version {} · MIT License", env!("CARGO_PKG_VERSION"))
+                        }
+                    },
                     10.5,
                     MUTED,
                 ));
@@ -1195,8 +1329,11 @@ impl RamPilotApp {
         ui.add_space(9.0);
         ui.add(
             egui::Label::new(text(
-                "Умный клинер оперативной памяти для Windows. Открытый исходный код, \
-                 без рекламы и телеметрии.",
+                tr(
+                    "Умный клинер оперативной памяти для Windows. Открытый исходный код, \
+                     без рекламы и телеметрии.",
+                    "A smart RAM cleaner for Windows. Open source, with no ads or telemetry.",
+                ),
                 11.0,
                 MUTED,
             ))
@@ -1208,7 +1345,7 @@ impl RamPilotApp {
 
         let github = action_row(
             ui,
-            "GitHub программы",
+            tr("GitHub программы", "Project GitHub"),
             "semetriya/ram-pilot",
             ACCENT,
             ACCENT_HOVER,
@@ -1220,7 +1357,7 @@ impl RamPilotApp {
         ui.add_space(2.0);
 
         let (value, value_color, enabled) = match &self.update {
-            UpdateState::Checking => ("Проверяю…".to_owned(), MUTED, false),
+            UpdateState::Checking => (tr("Проверяю…", "Checking…").to_owned(), MUTED, false),
             UpdateState::Downloading {
                 downloaded, total, ..
             } => {
@@ -1228,13 +1365,30 @@ impl RamPilotApp {
                     .filter(|total| *total > 0)
                     .map(|total| format!(" {}%", (downloaded * 100 / total).min(100)))
                     .unwrap_or_default();
-                (format!("Скачиваю…{percent}"), MUTED, false)
+                (
+                    format!("{}{percent}", tr("Скачиваю…", "Downloading…")),
+                    MUTED,
+                    false,
+                )
             }
-            UpdateState::Installing { .. } => ("Устанавливаю…".to_owned(), MUTED, false),
-            _ => ("Проверить наличие обновления".to_owned(), ACCENT, true),
+            UpdateState::Installing { .. } => {
+                (tr("Устанавливаю…", "Installing…").to_owned(), MUTED, false)
+            }
+            _ => (
+                tr("Проверить наличие обновления", "Check for updates").to_owned(),
+                ACCENT,
+                true,
+            ),
         };
         let hover_color = if enabled { ACCENT_HOVER } else { value_color };
-        let check = action_row(ui, "Обновления", &value, value_color, hover_color, enabled);
+        let check = action_row(
+            ui,
+            tr("Обновления", "Updates"),
+            &value,
+            value_color,
+            hover_color,
+            enabled,
+        );
         if check.clicked() {
             self.start_update_check(ctx);
         }
@@ -1269,11 +1423,22 @@ impl RamPilotApp {
             .backdrop_color(Color32::from_black_alpha(150))
             .show(ctx, |ui| {
                 ui.set_width(232.0);
-                ui.label(semi("Не удалось завершить процесс", 12.5, TEXT));
+                ui.label(semi(
+                    tr("Не удалось завершить процесс", "Could not end the process"),
+                    12.5,
+                    TEXT,
+                ));
                 ui.add_space(5.0);
                 ui.add(
                     egui::Label::new(text(
-                        format!("Ошибка: не удалось завершить «{name}» — {reason}."),
+                        match i18n::current() {
+                            Language::Ru => {
+                                format!("Ошибка: не удалось завершить «{name}» — {reason}.")
+                            }
+                            Language::En => {
+                                format!("Error: could not end “{name}” — {reason}.")
+                            }
+                        },
                         10.5,
                         TEXT,
                     ))
@@ -1281,7 +1446,7 @@ impl RamPilotApp {
                 );
                 ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ghost_button(ui, "Закрыть", 24.0).clicked() {
+                    if ghost_button(ui, tr("Закрыть", "Close"), 24.0).clicked() {
                         close = true;
                     }
                 });
@@ -1298,11 +1463,14 @@ impl RamPilotApp {
             .backdrop_color(Color32::from_black_alpha(150))
             .show(ctx, |ui| {
                 ui.set_width(240.0);
-                ui.label(semi("Очистить память?", 12.5, TEXT));
+                ui.label(semi(tr("Очистить память?", "Clean memory?"), 12.5, TEXT));
                 ui.add_space(5.0);
                 ui.add(
                     egui::Label::new(text(
-                        "Освободить standby-кэш и рабочие наборы фоновых процессов?",
+                        tr(
+                            "Освободить standby-кэш и рабочие наборы фоновых процессов?",
+                            "Free the standby cache and trim working sets of background processes?",
+                        ),
                         10.5,
                         MUTED,
                     ))
@@ -1310,11 +1478,12 @@ impl RamPilotApp {
                 );
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ghost_button(ui, "Отмена", 26.0).clicked() {
+                    if ghost_button(ui, tr("Отмена", "Cancel"), 26.0).clicked() {
                         decision = Some(false);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_button(ui, "Очистить", !self.cleaning).clicked() {
+                        if primary_button(ui, tr("Очистить", "Clean"), !self.cleaning).clicked()
+                        {
                             decision = Some(true);
                         }
                     });
@@ -1331,6 +1500,11 @@ impl RamPilotApp {
 
     fn modal_update(&mut self, ctx: &egui::Context) {
         let state = self.update.clone();
+        let language = self.settings.language;
+        let version_title = |version: &str| match language {
+            Language::Ru => format!("Вышла версия {version}"),
+            Language::En => format!("Version {version} is available"),
+        };
         let mut close = false;
 
         let response = egui::Modal::new(egui::Id::unique("update_modal"))
@@ -1341,11 +1515,16 @@ impl RamPilotApp {
                 match &state {
                     UpdateState::NoUpdates => {
                         ui.add(
-                            egui::Label::new(text("Пока что нет обновлений", 12.0, TEXT)).wrap(),
+                            egui::Label::new(text(
+                                tr("Пока что нет обновлений", "No updates available"),
+                                12.0,
+                                TEXT,
+                            ))
+                            .wrap(),
                         );
                         ui.add_space(12.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ghost_button(ui, "Закрыть", 24.0).clicked() {
+                            if ghost_button(ui, tr("Закрыть", "Close"), 24.0).clicked() {
                                 close = true;
                             }
                         });
@@ -1355,27 +1534,41 @@ impl RamPilotApp {
                         downloaded,
                         total,
                     } => {
-                        ui.label(semi(format!("Вышла версия {version}"), 12.5, TEXT));
+                        ui.label(semi(version_title(version), 12.5, TEXT));
                         ui.add_space(5.0);
-                        ui.add(egui::Label::new(text("Скачиваю обновление…", 10.5, MUTED)).wrap());
+                        ui.add(
+                            egui::Label::new(text(
+                                tr("Скачиваю обновление…", "Downloading update…"),
+                                10.5,
+                                MUTED,
+                            ))
+                            .wrap(),
+                        );
                         ui.add_space(9.0);
                         let bar_width = ui.available_width();
                         progress_bar(ui, *downloaded, *total, bar_width);
                         ui.add_space(5.0);
+                        let unit = language.pick("МБ", "MB");
                         let status = match total {
-                            Some(total) if *total > 0 => {
-                                format!("{} из {} МБ", fmt_mb(*downloaded), fmt_mb(*total))
-                            }
-                            _ => format!("{} МБ", fmt_mb(*downloaded)),
+                            Some(total) if *total > 0 => format!(
+                                "{} {} {} {unit}",
+                                fmt_mb(language, *downloaded),
+                                language.pick("из", "of"),
+                                fmt_mb(language, *total),
+                            ),
+                            _ => format!("{} {unit}", fmt_mb(language, *downloaded)),
                         };
                         ui.label(text(status, 10.5, DIM));
                     }
                     UpdateState::Installing { version } => {
-                        ui.label(semi(format!("Вышла версия {version}"), 12.5, TEXT));
+                        ui.label(semi(version_title(version), 12.5, TEXT));
                         ui.add_space(5.0);
                         ui.add(
                             egui::Label::new(text(
-                                "Устанавливаю обновление и перезапускаю RAM Pilot…",
+                                tr(
+                                    "Устанавливаю обновление и перезапускаю RAM Pilot…",
+                                    "Installing the update and restarting RAM Pilot…",
+                                ),
                                 10.5,
                                 MUTED,
                             ))
@@ -1388,7 +1581,7 @@ impl RamPilotApp {
                         ui.add(egui::Label::new(text(detail.clone(), 10.5, MUTED)).wrap());
                         ui.add_space(12.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ghost_button(ui, "Закрыть", 24.0).clicked() {
+                            if ghost_button(ui, tr("Закрыть", "Close"), 24.0).clicked() {
                                 close = true;
                             }
                         });
@@ -1992,7 +2185,14 @@ fn section_title(ui: &mut egui::Ui, title: &str) {
 
 /// Блок как в системном мониторе: заголовок-плашка и три строки
 /// «Используется / Доступно / Всего доступно» с вертикальным разделителем.
-fn usage_block(ui: &mut egui::Ui, title: &str, total: u64, used: u64, percent: f32) {
+fn usage_block(
+    ui: &mut egui::Ui,
+    language: Language,
+    title: &str,
+    total: u64,
+    used: u64,
+    percent: f32,
+) {
     let width = ui.available_width();
     let (head, _) =
         ui.allocate_exact_size(egui::vec2(width, BLOCK_HEADER_HEIGHT), egui::Sense::hover());
@@ -2010,9 +2210,18 @@ fn usage_block(ui: &mut egui::Ui, title: &str, total: u64, used: u64, percent: f
 
     let rows_top = ui.cursor().top();
     let rows = [
-        ("Используется", fmt_percent(percent)),
-        ("Доступно", fmt_bytes(total.saturating_sub(used))),
-        ("Всего доступно", fmt_bytes(total)),
+        (
+            language.pick("Используется", "Used"),
+            fmt_percent(language, percent),
+        ),
+        (
+            language.pick("Доступно", "Available"),
+            fmt_bytes(language, total.saturating_sub(used)),
+        ),
+        (
+            language.pick("Всего доступно", "Total"),
+            fmt_bytes(language, total),
+        ),
     ];
     for (label, value) in rows {
         let (row, _) =
@@ -2063,30 +2272,65 @@ fn progress_bar(ui: &mut egui::Ui, downloaded: u64, total: Option<u64>, width: f
     }
 }
 
-fn clean_message(report: &CleanReport, auto: bool) -> (String, Color32) {
-    let secs = format!("{:.2}", report.duration_ms as f64 / 1000.0).replace('.', ",");
+/// Десятичный разделитель по языку: в русском — запятая, в английском — точка.
+fn decimal(language: Language, value: &str) -> String {
+    match language {
+        Language::Ru => value.replace('.', ","),
+        Language::En => value.to_owned(),
+    }
+}
+
+fn clean_message(language: Language, report: &CleanReport, auto: bool) -> (String, Color32) {
+    let secs = decimal(
+        language,
+        &format!("{:.2}", report.duration_ms as f64 / 1000.0),
+    );
     if report.freed > 0 {
-        let body = format!(
-            "освобождено {} за {secs} с. подчищено процессов: {}.",
-            fmt_bytes(report.freed),
-            report.trimmed
-        );
+        let freed = fmt_bytes(language, report.freed);
+        let body = match language {
+            Language::Ru => format!(
+                "освобождено {freed} за {secs} с. подчищено процессов: {}.",
+                report.trimmed
+            ),
+            Language::En => format!(
+                "freed {freed} in {secs} s, processes trimmed: {}.",
+                report.trimmed
+            ),
+        };
         let line = if auto {
-            format!("Автоочистка: {body}")
+            format!("{}: {body}", language.pick("Автоочистка", "Auto-clean"))
         } else {
             capitalize(&body)
         };
         (line, TEXT)
     } else if !report.admin {
         (
-            "Ошибка: нет прав администратора, память не очищена.".to_owned(),
+            language
+                .pick(
+                    "Ошибка: нет прав администратора, память не очищена.",
+                    "Error: administrator rights required, memory was not cleaned.",
+                )
+                .to_owned(),
             TEXT,
         )
     } else if !report.purge_ok {
-        ("Ошибка: не удалось очистить standby-кэш.".to_owned(), TEXT)
+        (
+            language
+                .pick(
+                    "Ошибка: не удалось очистить standby-кэш.",
+                    "Error: could not clear the standby cache.",
+                )
+                .to_owned(),
+            TEXT,
+        )
     } else {
         (
-            "Освободилось 0 МБ — память и так почти не забита.".to_owned(),
+            language
+                .pick(
+                    "Освободилось 0 МБ — память и так почти не забита.",
+                    "0 MB freed — memory is barely loaded anyway.",
+                )
+                .to_owned(),
             MUTED,
         )
     }
@@ -2117,29 +2361,36 @@ fn bold(value: impl Into<String>, size: f32, color: Color32) -> RichText {
     text(value, size, color).variation("wght", 720.0)
 }
 
-/// Доля в процентах с одним знаком: «37,3%».
-fn fmt_percent(value: f32) -> String {
-    format!("{value:.1}%").replace('.', ",")
+/// Доля в процентах с одним знаком: «37,3%» / «37.3%».
+fn fmt_percent(language: Language, value: f32) -> String {
+    format!("{}%", decimal(language, &format!("{value:.1}")))
 }
 
-/// Байты → «6,35 ГБ» / «512 МБ» (с неразрывным пробелом).
-pub fn fmt_bytes(bytes: u64) -> String {
+/// Байты → «6,35 ГБ» / «512 МБ» / «6.35 GB» / «512 MB» (с неразрывным пробелом).
+pub fn fmt_bytes(language: Language, bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let b = bytes as f64;
-    if b >= KIB * KIB * KIB {
-        format!("{:.2}\u{00A0}ГБ", b / (KIB * KIB * KIB)).replace('.', ",")
+    let (number, unit) = if b >= KIB * KIB * KIB {
+        (
+            format!("{:.2}", b / (KIB * KIB * KIB)),
+            language.pick("ГБ", "GB"),
+        )
     } else if b >= KIB * KIB {
-        format!("{:.0}\u{00A0}МБ", b / (KIB * KIB))
+        (format!("{:.0}", b / (KIB * KIB)), language.pick("МБ", "MB"))
     } else if b >= KIB {
-        format!("{:.0}\u{00A0}КБ", b / KIB)
+        (format!("{:.0}", b / KIB), language.pick("КБ", "KB"))
     } else {
-        format!("{:.0}\u{00A0}Б", b)
-    }
+        (format!("{:.0}", b), language.pick("Б", "B"))
+    };
+    format!("{}\u{00A0}{unit}", decimal(language, &number))
 }
 
 /// Мегабайты с двумя знаками — для прогресса загрузки обновления.
-fn fmt_mb(bytes: u64) -> String {
-    format!("{:.2}", bytes as f64 / (1024.0 * 1024.0)).replace('.', ",")
+fn fmt_mb(language: Language, bytes: u64) -> String {
+    decimal(
+        language,
+        &format!("{:.2}", bytes as f64 / (1024.0 * 1024.0)),
+    )
 }
 
 #[cfg(test)]
@@ -2167,21 +2418,120 @@ mod tests {
     }
 
     #[test]
-    fn percent_is_formatted_with_comma() {
-        assert_eq!(fmt_percent(37.32), "37,3%");
-        assert_eq!(fmt_percent(0.0), "0,0%");
-        assert_eq!(fmt_percent(100.0), "100,0%");
+    fn percent_is_formatted_by_language() {
+        assert_eq!(fmt_percent(Language::Ru, 37.32), "37,3%");
+        assert_eq!(fmt_percent(Language::Ru, 0.0), "0,0%");
+        assert_eq!(fmt_percent(Language::Ru, 100.0), "100,0%");
+        assert_eq!(fmt_percent(Language::En, 37.32), "37.3%");
+        assert_eq!(fmt_percent(Language::En, 0.0), "0.0%");
+        assert_eq!(fmt_percent(Language::En, 100.0), "100.0%");
     }
 
     #[test]
-    fn bytes_are_formatted_with_comma_and_nbsp() {
-        assert_eq!(fmt_bytes(0), "0\u{00A0}Б");
-        assert_eq!(fmt_bytes(512 * 1024), "512\u{00A0}КБ");
-        assert_eq!(fmt_bytes(1536 * 1024 * 1024), "1,50\u{00A0}ГБ");
+    fn bytes_are_formatted_by_language_with_nbsp() {
+        assert_eq!(fmt_bytes(Language::Ru, 0), "0\u{00A0}Б");
+        assert_eq!(fmt_bytes(Language::Ru, 512 * 1024), "512\u{00A0}КБ");
         assert_eq!(
-            fmt_bytes((6.35 * 1024.0 * 1024.0 * 1024.0) as u64),
+            fmt_bytes(Language::Ru, 1536 * 1024 * 1024),
+            "1,50\u{00A0}ГБ"
+        );
+        assert_eq!(
+            fmt_bytes(Language::Ru, (6.35 * 1024.0 * 1024.0 * 1024.0) as u64),
             "6,35\u{00A0}ГБ"
         );
-        assert_eq!(fmt_bytes(2 * 1024 * 1024 * 1024), "2,00\u{00A0}ГБ");
+        assert_eq!(
+            fmt_bytes(Language::Ru, 2 * 1024 * 1024 * 1024),
+            "2,00\u{00A0}ГБ"
+        );
+
+        assert_eq!(fmt_bytes(Language::En, 0), "0\u{00A0}B");
+        assert_eq!(fmt_bytes(Language::En, 512 * 1024), "512\u{00A0}KB");
+        assert_eq!(
+            fmt_bytes(Language::En, 1536 * 1024 * 1024),
+            "1.50\u{00A0}GB"
+        );
+        assert_eq!(
+            fmt_bytes(Language::En, 2 * 1024 * 1024 * 1024),
+            "2.00\u{00A0}GB"
+        );
+        assert_eq!(fmt_mb(Language::Ru, 1536 * 1024), "1,50");
+        assert_eq!(fmt_mb(Language::En, 1536 * 1024), "1.50");
+    }
+
+    fn clean_report(freed: u64, trimmed: usize, admin: bool, purge_ok: bool) -> CleanReport {
+        CleanReport {
+            freed,
+            trimmed,
+            admin,
+            purge_ok,
+            duration_ms: 420,
+            after: None,
+        }
+    }
+
+    #[test]
+    fn clean_message_is_localized() {
+        let report = clean_report(1536 * 1024 * 1024, 12, true, true);
+        assert_eq!(
+            clean_message(Language::Ru, &report, false),
+            (
+                "Освобождено 1,50\u{00A0}ГБ за 0,42 с. подчищено процессов: 12.".to_owned(),
+                TEXT
+            )
+        );
+        assert_eq!(
+            clean_message(Language::Ru, &report, true).0,
+            "Автоочистка: освобождено 1,50\u{00A0}ГБ за 0,42 с. подчищено процессов: 12."
+        );
+        assert_eq!(
+            clean_message(Language::En, &report, false),
+            (
+                "Freed 1.50\u{00A0}GB in 0.42 s, processes trimmed: 12.".to_owned(),
+                TEXT
+            )
+        );
+        assert_eq!(
+            clean_message(Language::En, &report, true).0,
+            "Auto-clean: freed 1.50\u{00A0}GB in 0.42 s, processes trimmed: 12."
+        );
+    }
+
+    #[test]
+    fn clean_message_errors_and_zero_are_localized() {
+        let no_admin = clean_report(0, 0, false, true);
+        assert_eq!(
+            clean_message(Language::Ru, &no_admin, false).0,
+            "Ошибка: нет прав администратора, память не очищена."
+        );
+        assert_eq!(
+            clean_message(Language::En, &no_admin, false).0,
+            "Error: administrator rights required, memory was not cleaned."
+        );
+
+        let purge_failed = clean_report(0, 5, true, false);
+        assert_eq!(
+            clean_message(Language::Ru, &purge_failed, false).0,
+            "Ошибка: не удалось очистить standby-кэш."
+        );
+        assert_eq!(
+            clean_message(Language::En, &purge_failed, false).0,
+            "Error: could not clear the standby cache."
+        );
+
+        let zero = clean_report(0, 5, true, true);
+        assert_eq!(
+            clean_message(Language::Ru, &zero, false),
+            (
+                "Освободилось 0 МБ — память и так почти не забита.".to_owned(),
+                MUTED
+            )
+        );
+        assert_eq!(
+            clean_message(Language::En, &zero, false),
+            (
+                "0 MB freed — memory is barely loaded anyway.".to_owned(),
+                MUTED
+            )
+        );
     }
 }

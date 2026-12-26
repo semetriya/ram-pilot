@@ -8,10 +8,13 @@ use std::path::PathBuf;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::hotkey::Hotkey;
+use crate::i18n::Language;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Язык интерфейса. По умолчанию английский.
+    pub language: Language,
     /// Чистить память автоматически, когда она занята сильнее порога.
     pub auto_clean: bool,
     /// Порог занятой памяти в процентах: выше него срабатывает автоочистка.
@@ -39,6 +42,7 @@ fn hotkey_or_off<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hotkey, D
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             auto_clean: false,
             auto_clean_above_percent: 90,
             always_on_top: false,
@@ -102,6 +106,7 @@ mod tests {
     #[test]
     fn defaults_are_sane() {
         let s = Settings::default();
+        assert_eq!(s.language, Language::En);
         assert!(!s.auto_clean);
         assert_eq!(s.auto_clean_above_percent, 90);
         assert!(!s.always_on_top);
@@ -133,9 +138,23 @@ mod tests {
     fn old_file_gets_defaults_for_new_fields() {
         let s: Settings = serde_json::from_str(r#"{"always_on_top": true}"#).unwrap();
         assert!(s.always_on_top);
+        assert_eq!(s.language, Language::En);
         assert_eq!(s.auto_clean_above_percent, 90);
         assert!(!s.auto_clean);
         assert_eq!(s.clean_hotkey, Hotkey::OFF);
+    }
+
+    #[test]
+    fn language_is_saved_and_loaded() {
+        let s: Settings = serde_json::from_str(r#"{"language": "ru"}"#).unwrap();
+        assert_eq!(s.language, Language::Ru);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""language":"ru""#));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.language, Language::Ru);
+
+        let en: Settings = serde_json::from_str(r#"{"language": "en"}"#).unwrap();
+        assert_eq!(en.language, Language::En);
     }
 
     #[test]
@@ -153,6 +172,7 @@ mod tests {
     fn settings_roundtrip_through_json() {
         let hotkey = Hotkey::new(3, 0x4D);
         let s = Settings {
+            language: Language::Ru,
             always_on_top: true,
             confirm_clean: true,
             transparent_background: true,
@@ -162,11 +182,13 @@ mod tests {
         };
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.language, Language::Ru);
         assert!(back.always_on_top);
         assert!(back.confirm_clean);
         assert!(back.transparent_background);
         assert_eq!(back.clean_hotkey, hotkey);
-        assert_eq!(back.clean_hotkey.label(), "Ctrl + Alt + M");
+        assert_eq!(back.clean_hotkey.label(Language::Ru), "Ctrl + Alt + M");
+        assert_eq!(back.clean_hotkey.label(Language::En), "Ctrl + Alt + M");
         assert!(back.auto_clean);
     }
 }

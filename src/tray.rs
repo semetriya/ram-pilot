@@ -9,6 +9,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::i18n::Language;
+
 /// Что попросил пользователь через трей.
 #[derive(Clone, Copy, Debug)]
 pub enum TrayAction {
@@ -24,16 +26,23 @@ pub enum TrayAction {
 pub struct Tray {
     icon: TrayIcon,
     rx: Receiver<TrayAction>,
+    open: MenuItem,
+    clean: MenuItem,
+    quit: MenuItem,
 }
 
 impl Tray {
-    /// Создаёт иконку и меню. `None`, если трей создать не удалось —
+    /// Создаёт иконку и меню на выбранном языке. `None`, если трей создать не удалось —
     /// приложение просто продолжит работать без него.
-    pub fn new(egui_ctx: eframe::egui::Context) -> Option<Self> {
-        let open = MenuItem::new("Открыть RAM Pilot", true, None);
-        let clean = MenuItem::new("Очистить память", true, None);
+    pub fn new(egui_ctx: eframe::egui::Context, language: Language) -> Option<Self> {
+        let open = MenuItem::new(
+            language.pick("Открыть RAM Pilot", "Open RAM Pilot"),
+            true,
+            None,
+        );
+        let clean = MenuItem::new(language.pick("Очистить память", "Clean memory"), true, None);
         let separator = PredefinedMenuItem::separator();
-        let quit = MenuItem::new("Выход", true, None);
+        let quit = MenuItem::new(language.pick("Выход", "Quit"), true, None);
 
         let menu = Menu::new();
         if menu
@@ -45,7 +54,10 @@ impl Tray {
 
         let mut builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("RAM Pilot — память под контролем")
+            .with_tooltip(language.pick(
+                "RAM Pilot — память под контролем",
+                "RAM Pilot — memory under control",
+            ))
             // Левый клик открывает окно, меню — по правому клику.
             .with_menu_on_left_click(false);
         if let Some(icon) = tray_icon() {
@@ -94,7 +106,26 @@ impl Tray {
             }
         }));
 
-        Some(Self { icon, rx })
+        Some(Self {
+            icon,
+            rx,
+            open,
+            clean,
+            quit,
+        })
+    }
+
+    /// Переписать меню и стартовую подсказку на выбранный язык.
+    pub fn set_language(&self, language: Language) {
+        self.open
+            .set_text(language.pick("Открыть RAM Pilot", "Open RAM Pilot"));
+        self.clean
+            .set_text(language.pick("Очистить память", "Clean memory"));
+        self.quit.set_text(language.pick("Выход", "Quit"));
+        let _ = self.icon.set_tooltip(Some(language.pick(
+            "RAM Pilot — память под контролем",
+            "RAM Pilot — memory under control",
+        )));
     }
 
     /// Забрать накопившиеся команды из трея.

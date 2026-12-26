@@ -4,6 +4,7 @@ mod app;
 mod autostart;
 mod cleaner;
 mod hotkey;
+mod i18n;
 mod memory;
 mod processes;
 mod settings;

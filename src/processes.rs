@@ -13,6 +13,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 
+use crate::i18n::tr;
+
 #[derive(Clone, Debug)]
 pub struct ProcessInfo {
     pub pid: u32,
@@ -84,21 +86,36 @@ pub fn terminate(pid: u32) -> Result<(), String> {
     };
 
     if pid == std::process::id() {
-        return Err("это сама программа RAM Pilot".to_owned());
+        return Err(tr("это сама программа RAM Pilot", "this is RAM Pilot itself").to_owned());
     }
     if pid <= 4 {
-        return Err("это системный процесс Windows".to_owned());
+        return Err(tr(
+            "это системный процесс Windows",
+            "this is a Windows system process",
+        )
+        .to_owned());
     }
     unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, false, pid)
-            .map_err(|_| "нет доступа (процесс защищён системой)".to_owned())?;
+        let handle = OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|_| {
+            tr(
+                "нет доступа (процесс защищён системой)",
+                "access denied (process is protected by the system)",
+            )
+            .to_owned()
+        })?;
         let result = TerminateProcess(handle, 1);
         if result.is_ok() {
             // Немного ждём, чтобы процесс успел исчезнуть из списка.
             let _ = WaitForSingleObject(handle, 500);
         }
         let _ = CloseHandle(handle);
-        result.map_err(|_| "Windows отклонил завершение".to_owned())
+        result.map_err(|_| {
+            tr(
+                "Windows отклонил завершение",
+                "Windows rejected termination",
+            )
+            .to_owned()
+        })
     }
 }
 
