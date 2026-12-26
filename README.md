@@ -8,8 +8,7 @@
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
 [![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#)
 
-<!-- Сюда потом вставим скриншот приложения -->
-<!-- ![RAM Pilot](assets/screenshot.png) -->
+![RAM Pilot](assets/screenshot.png)
 
 ## Что уже умеет
 
@@ -35,7 +34,7 @@
 
 ## Статус
 
-🚧 **В активной разработке.** MVP (v0.1) готовится к релизу.
+🚀 **v0.1 вышла** — скачать можно в [Releases](../../releases). В активной разработке — v0.2.
 
 ## План
 
@@ -46,7 +45,9 @@
 
 ## Установка
 
-Готовых сборок пока нет. Когда появятся — они будут в [Releases](../../releases).
+Готовый `ram-pilot.exe` лежит в [Releases](../../releases): скачай `ram-pilot-v0.1.0-windows-x64.zip`, распакуй и запусти — установка не нужна.
+
+> При запуске Windows попросит права администратора: без них нельзя очистить standby-кэш. exe пока не подписан, поэтому SmartScreen может написать «Неизвестный издатель» — если не доверяешь готовому файлу, собери его сам из исходников.
 
 Собрать из исходников (нужен Rust):
 
@@ -57,8 +58,6 @@ cargo build --release
 ```
 
 Готовый файл появится в `target\release\ram-pilot.exe`.
-
-> При запуске Windows попросит права администратора: без них нельзя очистить standby-кэш.
 
 ## Лицензия
 
