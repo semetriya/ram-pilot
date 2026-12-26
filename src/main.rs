@@ -8,12 +8,18 @@ mod i18n;
 mod memory;
 mod processes;
 mod settings;
+mod single_instance;
 mod tray;
 mod update;
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    // Второй экземпляр только показывает окно уже работающего и выходит.
+    let Some(single) = single_instance::acquire() else {
+        return Ok(());
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("RAM Pilot")
         .with_inner_size([app::WINDOW_WIDTH, app::WINDOW_HEIGHT])
@@ -32,7 +38,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "RAM Pilot",
         options,
-        Box::new(|cc| Ok(Box::new(app::RamPilotApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::RamPilotApp::new(cc, single)))),
     )
 }
 

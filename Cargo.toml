@@ -1,6 +1,6 @@
 [package]
 name = "ram-pilot"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 authors = ["semetriya", "DeepSeek"]
 description = "Умный клинер оперативной памяти для Windows"

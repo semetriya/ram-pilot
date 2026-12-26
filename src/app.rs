@@ -13,6 +13,7 @@ use crate::i18n::{self, Language, tr};
 use crate::memory::{self, MemoryStats};
 use crate::processes::{self, ProcessInfo};
 use crate::settings::{self, Settings};
+use crate::single_instance::{self, SingleInstance};
 use crate::tray::{Tray, TrayAction};
 use crate::update::{self, UpdateEvent};
 
@@ -145,6 +146,11 @@ pub struct RamPilotApp {
     tray: Option<Tray>,
     exit_requested: bool,
     tray_state: Option<u32>,
+    /// Держит мьютекс единственного экземпляра, пока программа жива.
+    /// На время запуска новой версии при обновлении отпускается.
+    single: Option<SingleInstance>,
+    /// Сигналы от повторного запуска: показать окно.
+    single_rx: Receiver<()>,
     settings: Settings,
     last_auto_clean_at: Option<Instant>,
     autostart_enabled: bool,
@@ -166,7 +172,7 @@ pub struct RamPilotApp {
 }
 
 impl RamPilotApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, single: SingleInstance) -> Self {
         let ctx = &cc.egui_ctx;
         setup_style(ctx);
         update::cleanup_leftovers();
@@ -194,6 +200,8 @@ impl RamPilotApp {
         }
         let stats = memory::collect();
         let tray_percent = stats.used_percent().round().clamp(0.0, 100.0) as u32;
+        let wake_ctx = ctx.clone();
+        let single_rx = single.listen(move || wake_ctx.request_repaint());
 
         Self {
             icon: load_icon_texture(ctx),
@@ -212,6 +220,8 @@ impl RamPilotApp {
             tray: Tray::new(ctx.clone(), settings.language, tray_percent),
             exit_requested: false,
             tray_state: None,
+            single: Some(single),
+            single_rx,
             settings,
             last_auto_clean_at: None,
             autostart_enabled: autostart::is_enabled(),
@@ -297,6 +307,33 @@ impl RamPilotApp {
         self.reset_process_view();
         ctx.request_repaint();
         self.reveal_window(ctx);
+    }
+
+    /// Повторный запуск программы: показать уже работающее окно.
+    fn handle_second_launch(&mut self, ctx: &egui::Context) {
+        let mut asked = false;
+        while self.single_rx.try_recv().is_ok() {
+            asked = true;
+        }
+        if asked {
+            self.show_window(ctx);
+        }
+    }
+
+    /// После неудачного обновления снова занять место единственного экземпляра.
+    fn reclaim_single_instance(&mut self, ctx: &egui::Context) {
+        if self.single.is_some() {
+            return;
+        }
+        let Some(single) = single_instance::acquire() else {
+            // Мьютекс уже занял другой запущенный экземпляр — уступаем ему.
+            self.exit_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        };
+        let wake_ctx = ctx.clone();
+        self.single_rx = single.listen(move || wake_ctx.request_repaint());
+        self.single = Some(single);
     }
 
     /// Обработать команды из трея и закрытие окна.
@@ -614,25 +651,36 @@ impl RamPilotApp {
                 UpdateEvent::Installing { version } => {
                     self.update = UpdateState::Installing { version };
                 }
-                UpdateEvent::Ready { version, exe } => match update::install_update(&exe) {
-                    Ok(_) => {
-                        // Новая версия уже запущена — эта копия закрывается.
-                        self.update = UpdateState::Idle;
-                        self.update_modal = false;
-                        self.update_rx = None;
-                        self.exit_requested = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        return;
+                UpdateEvent::Ready { version, exe } => {
+                    // Новая версия запускается, пока эта копия ещё жива: отпускаем
+                    // мьютекс, чтобы она смогла стать единственным экземпляром.
+                    self.single = None;
+                    match update::install_update(&exe) {
+                        Ok(_) => {
+                            // Новая версия уже запущена — эта копия закрывается.
+                            self.update = UpdateState::Idle;
+                            self.update_modal = false;
+                            self.update_rx = None;
+                            self.exit_requested = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            return;
+                        }
+                        Err(detail) => {
+                            self.reclaim_single_instance(ctx);
+                            if self.exit_requested {
+                                return;
+                            }
+                            let title = match self.settings.language {
+                                Language::Ru => {
+                                    format!("Не удалось установить обновление {version}")
+                                }
+                                Language::En => format!("Could not install update {version}"),
+                            };
+                            self.update = UpdateState::Failed { title, detail };
+                            self.update_modal = true;
+                        }
                     }
-                    Err(detail) => {
-                        let title = match self.settings.language {
-                            Language::Ru => format!("Не удалось установить обновление {version}"),
-                            Language::En => format!("Could not install update {version}"),
-                        };
-                        self.update = UpdateState::Failed { title, detail };
-                        self.update_modal = true;
-                    }
-                },
+                }
                 UpdateEvent::Failed { title, detail } => {
                     self.update = UpdateState::Failed { title, detail };
                     self.update_modal = true;
@@ -1606,6 +1654,7 @@ impl RamPilotApp {
 
 impl eframe::App for RamPilotApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_second_launch(ctx);
         self.handle_tray(ctx);
         self.handle_hotkeys(ctx);
         self.handle_hotkey_recorder(ctx);

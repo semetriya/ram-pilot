@@ -11,11 +11,15 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 use crate::i18n::Language;
 
-/// Размер иконки трея: Windows сам масштабирует её под панель задач и DPI.
-const ICON_SIZE: usize = 32;
+/// Логическая сетка иконки 16×16 — столько пикселей занимает иконка в трее при 100% масштабе.
+const ICON_GRID: usize = 16;
+/// Иконка отдаётся в 32×32: каждый логический пиксель — блок 2×2.
+const ICON_SCALE: usize = 2;
+/// Размер иконки трея в пикселях.
+const ICON_SIZE: usize = ICON_GRID * ICON_SCALE;
 /// Акцентный цвет RAM Pilot — как у кнопок в окне.
 const ACCENT: [u8; 4] = [72, 132, 232, 255];
-/// Цвет текста на акценте.
+/// Цвет цифр на акценте.
 const ON_ACCENT: [u8; 4] = [248, 250, 252, 255];
 
 /// Что попросил пользователь через трей.
@@ -160,110 +164,153 @@ impl Tray {
     }
 }
 
-/// Пиксельные цифры 3×5 и знак «%»; у единицы две колонки — чтобы «100%» влезало в иконку.
-const GLYPHS: [[&str; 5]; 11] = [
-    ["111", "101", "101", "101", "111"], // 0
-    ["01", "11", "01", "01", "11"],      // 1
-    ["111", "001", "111", "100", "111"], // 2
-    ["111", "001", "111", "001", "111"], // 3
-    ["101", "101", "111", "001", "001"], // 4
-    ["111", "100", "111", "001", "111"], // 5
-    ["111", "100", "111", "101", "111"], // 6
-    ["111", "001", "010", "010", "010"], // 7
-    ["111", "101", "111", "101", "111"], // 8
-    ["111", "101", "111", "001", "111"], // 9
-    ["101", "001", "010", "100", "101"], // %
-];
+/// Ячейка логической сетки: 0 — прозрачно, 1 — фон, 2 — цифры.
+type Grid = [[u8; ICON_GRID]; ICON_GRID];
 
-/// Иконка 32×32: «37%» белым на акцентной плашке.
+/// Иконка 32×32: крупные белые цифры процента на акцентной плашке.
 fn percent_icon(percent: u32) -> Option<Icon> {
     Icon::from_rgba(percent_rgba(percent), ICON_SIZE as u32, ICON_SIZE as u32).ok()
 }
 
 fn percent_label(percent: u32) -> String {
-    format!("{}%", percent.min(100))
+    percent.min(100).to_string()
 }
 
-/// RGBA-пиксели иконки: скруглённая акцентная плашка и процент по центру.
+/// RGBA-пиксели иконки: скруглённая акцентная плашка и число процентов.
 fn percent_rgba(percent: u32) -> Vec<u8> {
+    let grid = percent_grid(percent);
     let mut rgba = vec![0u8; ICON_SIZE * ICON_SIZE * 4];
-    const RADIUS: f32 = 6.0;
-    let edge = ICON_SIZE as f32 - RADIUS;
-    for y in 0..ICON_SIZE {
-        for x in 0..ICON_SIZE {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            let dx = if fx < RADIUS {
-                RADIUS - fx
-            } else if fx > edge {
-                fx - edge
-            } else {
-                0.0
+    for gy in 0..ICON_GRID {
+        for gx in 0..ICON_GRID {
+            let color = match grid[gy][gx] {
+                1 => ACCENT,
+                2 => ON_ACCENT,
+                _ => [0, 0, 0, 0],
             };
-            let dy = if fy < RADIUS {
-                RADIUS - fy
-            } else if fy > edge {
-                fy - edge
-            } else {
-                0.0
-            };
-            if dx * dx + dy * dy <= RADIUS * RADIUS {
-                let i = (y * ICON_SIZE + x) * 4;
-                rgba[i..i + 4].copy_from_slice(&ACCENT);
-            }
-        }
-    }
-    draw_label(&mut rgba, &percent_label(percent));
-    rgba
-}
-
-fn draw_label(rgba: &mut [u8], label: &str) {
-    const COL_PX: usize = 2;
-    const ROW_PX: usize = 4;
-    const GAP_PX: usize = 2;
-    let glyphs: Vec<&[&str; 5]> = label
-        .chars()
-        .filter_map(|ch| glyph_index(ch).map(|index| &GLYPHS[index]))
-        .collect();
-    let text_width: usize = glyphs
-        .iter()
-        .map(|glyph| glyph[0].len() * COL_PX)
-        .sum::<usize>()
-        + GAP_PX * glyphs.len().saturating_sub(1);
-    let y = (ICON_SIZE - 5 * ROW_PX) / 2;
-    let mut x = (ICON_SIZE - text_width) / 2;
-    for glyph in glyphs {
-        for (row, pixels) in glyph.iter().enumerate() {
-            for (col, pixel) in pixels.bytes().enumerate() {
-                if pixel == b'1' {
-                    fill_rect(
-                        rgba,
-                        x + col * COL_PX,
-                        y + row * ROW_PX,
-                        COL_PX,
-                        ROW_PX,
-                        ON_ACCENT,
-                    );
+            for sy in 0..ICON_SCALE {
+                for sx in 0..ICON_SCALE {
+                    let x = gx * ICON_SCALE + sx;
+                    let y = gy * ICON_SCALE + sy;
+                    let i = (y * ICON_SIZE + x) * 4;
+                    rgba[i..i + 4].copy_from_slice(&color);
                 }
             }
         }
-        x += glyph[0].len() * COL_PX + GAP_PX;
+    }
+    rgba
+}
+
+fn percent_grid(percent: u32) -> Grid {
+    let mut grid = [[0u8; ICON_GRID]; ICON_GRID];
+    for (y, row) in grid.iter_mut().enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
+            if inside_badge(x, y) {
+                *cell = 1;
+            }
+        }
+    }
+    draw_number(&mut grid, &percent_label(percent));
+    grid
+}
+
+/// Скруглённый квадрат радиуса 4 логических пикселя.
+fn inside_badge(x: usize, y: usize) -> bool {
+    const RADIUS: f32 = 4.0;
+    let fx = x as f32 + 0.5;
+    let fy = y as f32 + 0.5;
+    let edge = ICON_GRID as f32 - RADIUS;
+    let dx = fx - fx.clamp(RADIUS, edge);
+    let dy = fy - fy.clamp(RADIUS, edge);
+    dx * dx + dy * dy <= RADIUS * RADIUS
+}
+
+/// Число крупными «семисегментными» цифрами: штрих 2 пикселя, высота 10.
+/// Две цифры занимают 14 клеток из 16, три («100») — 15.
+fn draw_number(grid: &mut Grid, text: &str) {
+    const TOP: usize = 3;
+    const HEIGHT: usize = 10;
+    let digits: Vec<char> = text.chars().collect();
+    let three = digits.len() >= 3;
+    let gap = if three { 1 } else { 2 };
+    let widths: Vec<usize> = digits
+        .iter()
+        .map(|&ch| {
+            if ch == '1' {
+                3
+            } else if three {
+                5
+            } else {
+                6
+            }
+        })
+        .collect();
+    let total: usize = widths.iter().sum::<usize>() + gap * digits.len().saturating_sub(1);
+    let mut x = (ICON_GRID - total) / 2;
+    for (ch, width) in digits.iter().zip(widths) {
+        if *ch == '1' {
+            draw_one(grid, x, TOP);
+        } else {
+            draw_seven_seg(grid, x, TOP, width, HEIGHT, *ch);
+        }
+        x += width + gap;
     }
 }
 
-fn glyph_index(ch: char) -> Option<usize> {
-    match ch {
-        '0'..='9' => Some(ch as usize - '0' as usize),
-        '%' => Some(10),
-        _ => None,
+/// Единица с флажком: 3 клетки в ширину, чтобы не сливалась с чертой.
+fn draw_one(grid: &mut Grid, x: usize, y: usize) {
+    grid_rect(grid, x, y, 3, 2);
+    grid_rect(grid, x + 1, y + 2, 2, 8);
+}
+
+fn draw_seven_seg(grid: &mut Grid, x: usize, y: usize, width: usize, height: usize, digit: char) {
+    const T: usize = 2;
+    const A: u8 = 1 << 0;
+    const B: u8 = 1 << 1;
+    const C: u8 = 1 << 2;
+    const D: u8 = 1 << 3;
+    const E: u8 = 1 << 4;
+    const F: u8 = 1 << 5;
+    const G: u8 = 1 << 6;
+    let segs = match digit {
+        '0' => A | B | C | D | E | F,
+        '2' => A | B | G | E | D,
+        '3' => A | B | G | C | D,
+        '4' => F | G | B | C,
+        '5' => A | F | G | C | D,
+        '6' => A | F | G | E | C | D,
+        '7' => A | B | C,
+        '8' => A | B | C | D | E | F | G,
+        '9' => A | B | C | D | F | G,
+        _ => return,
+    };
+    let on = |seg: u8| segs & seg != 0;
+    if on(A) {
+        grid_rect(grid, x, y, width, T);
+    }
+    if on(G) {
+        grid_rect(grid, x, y + (height - T) / 2, width, T);
+    }
+    if on(D) {
+        grid_rect(grid, x, y + height - T, width, T);
+    }
+    if on(F) {
+        grid_rect(grid, x, y, T, height / 2 + 1);
+    }
+    if on(B) {
+        grid_rect(grid, x + width - T, y, T, height / 2 + 1);
+    }
+    if on(E) {
+        grid_rect(grid, x, y + (height - T) / 2, T, height / 2 + 1);
+    }
+    if on(C) {
+        grid_rect(grid, x + width - T, y + (height - T) / 2, T, height / 2 + 1);
     }
 }
 
-fn fill_rect(rgba: &mut [u8], x: usize, y: usize, width: usize, height: usize, color: [u8; 4]) {
-    for py in y..(y + height).min(ICON_SIZE) {
-        for px in x..(x + width).min(ICON_SIZE) {
-            let i = (py * ICON_SIZE + px) * 4;
-            rgba[i..i + 4].copy_from_slice(&color);
+fn grid_rect(grid: &mut Grid, x: usize, y: usize, width: usize, height: usize) {
+    for py in y..(y + height).min(ICON_GRID) {
+        for px in x..(x + width).min(ICON_GRID) {
+            grid[py][px] = 2;
         }
     }
 }
@@ -273,24 +320,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percent_labels_are_clamped() {
-        assert_eq!(percent_label(0), "0%");
-        assert_eq!(percent_label(37), "37%");
-        assert_eq!(percent_label(100), "100%");
-        assert_eq!(percent_label(150), "100%");
+    fn labels_are_plain_numbers_up_to_100() {
+        assert_eq!(percent_label(0), "0");
+        assert_eq!(percent_label(37), "37");
+        assert_eq!(percent_label(100), "100");
+        assert_eq!(percent_label(150), "100");
     }
 
     #[test]
-    fn labels_fit_the_icon() {
+    fn numbers_stay_inside_the_badge() {
         for percent in 0..=150 {
-            let label = percent_label(percent);
-            let width: usize = label
-                .chars()
-                .filter_map(|ch| glyph_index(ch).map(|index| &GLYPHS[index]))
-                .map(|glyph| glyph[0].len() * 2)
-                .sum::<usize>()
-                + 2 * (label.chars().count() - 1);
-            assert!(width <= ICON_SIZE, "{label} is {width} px wide");
+            let grid = percent_grid(percent);
+            let mut digit_cells = 0;
+            for (y, row) in grid.iter().enumerate() {
+                for (x, &cell) in row.iter().enumerate() {
+                    if cell == 2 {
+                        digit_cells += 1;
+                        assert!(
+                            inside_badge(x, y),
+                            "{percent}% draws outside the badge at {x},{y}"
+                        );
+                    }
+                }
+            }
+            assert!(digit_cells > 20, "{percent}% has no readable digits");
         }
     }
 
@@ -303,11 +356,34 @@ mod tests {
             [icon[i], icon[i + 1], icon[i + 2], icon[i + 3]]
         };
         assert_eq!(pixel(0, 0)[3], 0, "rounded corner stays transparent");
-        assert_eq!(pixel(ICON_SIZE / 2, 1), ACCENT);
+        assert_eq!(pixel((ICON_GRID / 2) * ICON_SCALE, 0), ACCENT);
         let text_pixels = icon.chunks_exact(4).filter(|px| *px == ON_ACCENT).count();
-        assert!(text_pixels > 0, "label is drawn");
+        assert!(text_pixels > 0, "digits are drawn");
         assert_ne!(percent_rgba(37), percent_rgba(38));
         assert_ne!(percent_rgba(9), percent_rgba(100));
+        assert_eq!(percent_rgba(100), percent_rgba(150));
+    }
+
+    #[test]
+    fn numbers_fill_the_icon_evenly() {
+        let bounds = |percent: u32| {
+            let grid = percent_grid(percent);
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0, usize::MAX, 0);
+            for (y, row) in grid.iter().enumerate() {
+                for (x, &cell) in row.iter().enumerate() {
+                    if cell == 2 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            (min_x, max_x, min_y, max_y)
+        };
+        assert_eq!(bounds(5), (5, 10, 3, 12), "one digit is centered");
+        assert_eq!(bounds(36), (1, 14, 3, 12), "two digits span 14 of 16 cells");
+        assert_eq!(bounds(100), (0, 14, 3, 12), "100 spans 15 of 16 cells");
     }
 
     #[test]
