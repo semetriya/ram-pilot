@@ -51,40 +51,66 @@ pub fn list_basic() -> Vec<(u32, String)> {
     result
 }
 
-/// Все процессы, у которых удалось прочитать счётчики памяти.
-pub fn all() -> Vec<ProcessInfo> {
-    list_basic()
+/// Все процессы, отсортированные по занимаемой физической памяти (крупные сверху).
+/// Если память процесса прочитать не удалось, он остаётся в списке с нулём.
+pub fn all_sorted() -> Vec<ProcessInfo> {
+    let mut list: Vec<ProcessInfo> = list_basic()
         .into_iter()
         .filter(|(pid, _)| *pid != 0)
-        .filter_map(|(pid, name)| {
-            let (working_set, private_bytes) = memory_of(pid)?;
-            Some(ProcessInfo {
+        .map(|(pid, name)| {
+            let (working_set, private_bytes) = memory_of(pid).unwrap_or((0, 0));
+            ProcessInfo {
                 pid,
                 name,
                 working_set,
                 private_bytes,
-            })
+            }
         })
-        .collect()
-}
-
-/// Топ процессов по занимаемой физической памяти (working set).
-pub fn top_by_memory(limit: usize) -> Vec<ProcessInfo> {
-    let mut list = all();
+        .collect();
     list.sort_by(|a, b| {
         b.working_set
             .cmp(&a.working_set)
-            .then(b.private_bytes.cmp(&a.private_bytes))
+            .then_with(|| b.private_bytes.cmp(&a.private_bytes))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then(a.pid.cmp(&b.pid))
     });
-    list.truncate(limit);
     list
+}
+
+/// Завершить процесс. `Err` — короткая причина для сообщения пользователю.
+pub fn terminate(pid: u32) -> Result<(), String> {
+    use windows::Win32::System::Threading::{
+        PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
+
+    if pid == std::process::id() {
+        return Err("это сама программа RAM Pilot".to_owned());
+    }
+    if pid <= 4 {
+        return Err("это системный процесс Windows".to_owned());
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, false, pid)
+            .map_err(|_| "нет доступа (процесс защищён системой)".to_owned())?;
+        let result = TerminateProcess(handle, 1);
+        if result.is_ok() {
+            // Немного ждём, чтобы процесс успел исчезнуть из списка.
+            let _ = WaitForSingleObject(handle, 500);
+        }
+        let _ = CloseHandle(handle);
+        result.map_err(|_| "Windows отклонил завершение".to_owned())
+    }
 }
 
 /// Working set и private bytes процесса. `None`, если процесс защищён/недоступен.
 fn memory_of(pid: u32) -> Option<(u64, u64)> {
     unsafe {
-        let handle =
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid).ok()?;
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+            false,
+            pid,
+        )
+        .ok()?;
         let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
         let ok = K32GetProcessMemoryInfo(
             handle,
@@ -93,10 +119,7 @@ fn memory_of(pid: u32) -> Option<(u64, u64)> {
         );
         let _ = CloseHandle(handle);
         if ok.as_bool() {
-            Some((
-                counters.WorkingSetSize as u64,
-                counters.PrivateUsage as u64,
-            ))
+            Some((counters.WorkingSetSize as u64, counters.PrivateUsage as u64))
         } else {
             None
         }

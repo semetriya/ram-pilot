@@ -1,86 +1,282 @@
-//! Интерфейс RAM Pilot: тёмный минималистичный экран с разбивкой памяти,
-//! кнопкой очистки и топом процессов.
+//! Интерфейс RAM Pilot: компактное окно-утилита с вкладками
+//! «Память», «Процессы», «Настройки» и «О программе».
 
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke};
 
+use crate::autostart;
 use crate::cleaner::{self, CleanReport};
+use crate::hotkey::{self, Hotkey, HotkeyManager};
 use crate::memory::{self, MemoryStats};
 use crate::processes::{self, ProcessInfo};
+use crate::settings::{self, Settings};
 use crate::tray::{Tray, TrayAction};
+use crate::update::{self, UpdateEvent};
 
-// ── Палитра: чёрный / белый / серый, без визуального шума ──────────────
-const BG: Color32 = Color32::from_rgb(8, 9, 11);
-const CARD: Color32 = Color32::from_rgb(17, 19, 23);
-const CARD_BORDER: Color32 = Color32::from_rgb(33, 37, 44);
-const TRACK: Color32 = Color32::from_rgb(29, 32, 38);
-const TEXT: Color32 = Color32::from_rgb(236, 239, 243);
-const MUTED: Color32 = Color32::from_rgb(142, 150, 161);
-const DIM: Color32 = Color32::from_rgb(90, 97, 108);
-const ACTIVE: Color32 = Color32::from_rgb(228, 233, 240);
-const STANDBY: Color32 = Color32::from_rgb(118, 128, 142);
-const MODIFIED: Color32 = Color32::from_rgb(196, 172, 132);
-const FREE_DOT: Color32 = Color32::from_rgb(84, 91, 102);
-const OK: Color32 = Color32::from_rgb(150, 210, 165);
-const WARN: Color32 = Color32::from_rgb(214, 178, 120);
-const BTN_TEXT: Color32 = Color32::from_rgb(10, 11, 13);
+// ── Палитра: нейтральные серые + один акцент (синий) ───────────────────
+const BG: Color32 = Color32::from_rgb(21, 22, 24);
+const SURFACE: Color32 = Color32::from_rgb(32, 34, 38);
+const SURFACE_HOVER: Color32 = Color32::from_rgb(41, 44, 49);
+const SURFACE_ACTIVE: Color32 = Color32::from_rgb(49, 52, 58);
+const BORDER: Color32 = Color32::from_rgb(49, 52, 57);
+const BORDER_STRONG: Color32 = Color32::from_rgb(75, 79, 88);
+const TRACK: Color32 = Color32::from_rgb(50, 53, 58);
+const TEXT: Color32 = Color32::from_rgb(230, 233, 237);
+const MUTED: Color32 = Color32::from_rgb(154, 160, 168);
+const DIM: Color32 = Color32::from_rgb(110, 116, 125);
+const ACCENT: Color32 = Color32::from_rgb(72, 132, 232);
+const ACCENT_HOVER: Color32 = Color32::from_rgb(88, 146, 240);
+const ACCENT_ACTIVE: Color32 = Color32::from_rgb(57, 115, 214);
+const ON_ACCENT: Color32 = Color32::from_rgb(248, 250, 252);
+/// Фон окна с включённой прозрачностью.
+const BG_TRANSPARENT: Color32 = Color32::from_rgba_premultiplied(18, 19, 20, 214);
 
-const TOP_PROCESSES: usize = 12;
+const RADIUS: u8 = 4;
+
+// Окно: одна ширина и высота для всех вкладок, чтобы оно не прыгало.
+pub const WINDOW_WIDTH: f32 = 320.0;
+pub const WINDOW_HEIGHT: f32 = 400.0;
+const PANEL_MARGIN_X: i8 = 10;
+const PANEL_MARGIN_TOP: i8 = 8;
+const PANEL_MARGIN_BOTTOM: i8 = 10;
+/// Иконка слева от вкладок.
+const HEADER_HEIGHT: f32 = 16.0;
+const TAB_HEIGHT: f32 = 23.0;
+const BLOCK_HEADER_HEIGHT: f32 = 18.0;
+const BLOCK_ROW_HEIGHT: f32 = 19.0;
+const BLOCK_GAP: f32 = 12.0;
+const COLUMN_GAP: f32 = 8.0;
+const ROW_HEIGHT: f32 = 19.0;
+
 const REFRESH_STATS: Duration = Duration::from_millis(900);
 const REFRESH_PROCESSES: Duration = Duration::from_secs(2);
+/// Не чаще раза в столько времени автоочистка может запускаться сама.
+const AUTO_CLEAN_COOLDOWN: Duration = Duration::from_secs(90);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Memory,
+    Processes,
+    Settings,
+    About,
+}
+
+impl Page {
+    const ALL: [Self; 4] = [Self::Memory, Self::Processes, Self::Settings, Self::About];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Memory => "Память",
+            Self::Processes => "Процессы",
+            Self::Settings => "Настройки",
+            Self::About => "О программе",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsPage {
+    #[default]
+    General,
+    Appearance,
+    Tray,
+    Cleaning,
+}
+
+impl SettingsPage {
+    const ALL: [Self; 4] = [Self::General, Self::Appearance, Self::Tray, Self::Cleaning];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::General => "Основные",
+            Self::Appearance => "Оформление",
+            Self::Tray => "Трей",
+            Self::Cleaning => "Очистка памяти",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    NoUpdates,
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Installing {
+        version: String,
+    },
+    Failed {
+        title: String,
+        detail: String,
+    },
+}
+
+impl UpdateState {
+    fn busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Downloading { .. } | Self::Installing { .. }
+        )
+    }
+}
 
 pub struct RamPilotApp {
+    icon: Option<egui::TextureHandle>,
+    page: Page,
+    settings_page: SettingsPage,
     stats: MemoryStats,
     last_stats_at: Instant,
     processes: Vec<ProcessInfo>,
     last_processes_at: Option<Instant>,
+    process_query: String,
     cleaning: bool,
     last_clean: Option<CleanReport>,
+    last_clean_auto: bool,
+    clean_is_auto: bool,
     clean_rx: Option<Receiver<CleanReport>>,
-    is_admin: bool,
-    icon: Option<egui::TextureHandle>,
     tray: Option<Tray>,
     exit_requested: bool,
-    tray_percent: Option<u32>,
+    tray_state: Option<u32>,
+    settings: Settings,
+    last_auto_clean_at: Option<Instant>,
+    autostart_enabled: bool,
+    autostart_error: bool,
+    applied_on_top: bool,
+    confirm_clean_open: bool,
+    process_error: Option<(String, String)>,
+    hotkeys: Option<HotkeyManager>,
+    hotkey_pending: Option<Hotkey>,
+    hotkey_applied: Hotkey,
+    hotkey_recording: bool,
+    hotkey_record_hint: bool,
+    hotkey_error: bool,
+    /// Физическое состояние клавиш для рекордера (см. `hotkey::newly_pressed`).
+    hotkey_keys_down: [bool; 256],
+    update_rx: Option<Receiver<UpdateEvent>>,
+    update: UpdateState,
+    update_modal: bool,
 }
 
 impl RamPilotApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
         setup_style(ctx);
+        update::cleanup_leftovers();
 
-        let icon = image::load_from_memory(include_bytes!("../assets/icon.png"))
-            .ok()
-            .map(|img| {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                ctx.load_texture("ram-pilot-icon", color, egui::TextureOptions::LINEAR)
-            });
+        let settings = settings::load();
+        // Автозапуск (--autostart) или «Запускать свёрнутой» — окно сразу живёт в трее.
+        if autostart::started_hidden() || settings.start_minimized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        let hotkeys = HotkeyManager::new(ctx.clone());
+        let mut hotkey_pending = None;
+        if !settings.clean_hotkey.is_off() {
+            if let Some(manager) = &hotkeys {
+                manager.set(settings.clean_hotkey);
+                hotkey_pending = Some(settings.clean_hotkey);
+            }
+        }
+        let applied_on_top = settings.always_on_top;
+        if applied_on_top {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+        }
 
         Self {
+            icon: load_icon_texture(ctx),
+            page: Page::Memory,
+            settings_page: SettingsPage::General,
             stats: memory::collect(),
             last_stats_at: Instant::now(),
             processes: Vec::new(),
             last_processes_at: None,
+            process_query: String::new(),
             cleaning: false,
             last_clean: None,
+            last_clean_auto: false,
+            clean_is_auto: false,
             clean_rx: None,
-            is_admin: cleaner::is_admin(),
-            icon,
             tray: Tray::new(ctx.clone()),
             exit_requested: false,
-            tray_percent: None,
+            tray_state: None,
+            settings,
+            last_auto_clean_at: None,
+            autostart_enabled: autostart::is_enabled(),
+            autostart_error: false,
+            applied_on_top,
+            confirm_clean_open: false,
+            process_error: None,
+            hotkeys,
+            hotkey_pending,
+            hotkey_applied: Hotkey::OFF,
+            hotkey_recording: false,
+            hotkey_record_hint: false,
+            hotkey_error: false,
+            hotkey_keys_down: [false; 256],
+            update_rx: None,
+            update: UpdateState::Idle,
+            update_modal: false,
         }
     }
 
-    /// Показать окно (из трея или после сворачивания).
-    fn show_window(&self, ctx: &egui::Context) {
+    /// Перейти на вкладку; список процессов держим только пока он нужен.
+    fn open_page(&mut self, ctx: &egui::Context, page: Page) {
+        if self.page == page {
+            return;
+        }
+        self.page = page;
+        if page == Page::Processes {
+            self.refresh_processes();
+        } else {
+            self.processes.clear();
+        }
+        ctx.request_repaint();
+    }
+
+    fn reset_process_view(&mut self) {
+        self.processes.clear();
+        self.process_query.clear();
+    }
+
+    fn refresh_processes(&mut self) {
+        self.processes = processes::all_sorted();
+        self.last_processes_at = Some(Instant::now());
+    }
+
+    fn filtered_processes(&self) -> Vec<&ProcessInfo> {
+        let query = self.process_query.trim().to_lowercase();
+        self.processes
+            .iter()
+            .filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query))
+            .collect()
+    }
+
+    fn save_settings(&mut self) {
+        self.settings.clamp();
+        settings::save(&self.settings);
+    }
+
+    fn reveal_window(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Показать главную (из трея).
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.page = Page::Memory;
+        self.reset_process_view();
+        ctx.request_repaint();
+        self.reveal_window(ctx);
     }
 
     /// Обработать команды из трея и закрытие окна.
@@ -89,7 +285,7 @@ impl RamPilotApp {
         for action in actions {
             match action {
                 TrayAction::Open => self.show_window(ctx),
-                TrayAction::Clean => self.start_clean(ctx),
+                TrayAction::Clean => self.request_clean(ctx),
                 TrayAction::Quit => {
                     self.exit_requested = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -104,27 +300,47 @@ impl RamPilotApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.page = Page::Memory;
+            self.reset_process_view();
         }
     }
 
-    /// Обновить подсказку трея, только если процент изменился.
+    /// Обновить подсказку трея, только если она изменилась.
     fn sync_tray_tooltip(&mut self) {
         let Some(tray) = &self.tray else {
             return;
         };
         let percent = self.stats.used_percent().round() as u32;
-        if self.tray_percent != Some(percent) {
-            self.tray_percent = Some(percent);
+        if self.tray_state != Some(percent) {
+            self.tray_state = Some(percent);
             tray.set_tooltip(&format!("RAM Pilot — занято {percent}% ОЗУ"));
         }
     }
 
-    fn start_clean(&mut self, ctx: &egui::Context) {
+    /// Ручная очистка: через подтверждение, если оно включено в настройках.
+    fn request_clean(&mut self, ctx: &egui::Context) {
+        if self.cleaning || self.confirm_clean_open {
+            return;
+        }
+        if self.settings.confirm_clean {
+            self.confirm_clean_open = true;
+            self.reveal_window(ctx);
+            ctx.request_repaint();
+        } else {
+            self.start_clean(ctx, false);
+        }
+    }
+
+    fn start_clean(&mut self, ctx: &egui::Context, auto: bool) {
         if self.cleaning {
             return;
         }
         self.cleaning = true;
+        self.clean_is_auto = auto;
         self.last_clean = None;
+        if auto {
+            self.last_auto_clean_at = Some(Instant::now());
+        }
 
         let (tx, rx) = mpsc::channel();
         self.clean_rx = Some(rx);
@@ -134,6 +350,24 @@ impl RamPilotApp {
             let _ = tx.send(report);
             ctx.request_repaint();
         });
+    }
+
+    /// Автоочистка: когда занятой памяти больше порога и с прошлой попытки
+    /// прошёл cooldown.
+    fn maybe_auto_clean(&mut self, ctx: &egui::Context, now: Instant) {
+        if !self.settings.auto_clean || self.cleaning {
+            return;
+        }
+        if self
+            .last_auto_clean_at
+            .is_some_and(|t| now.duration_since(t) < AUTO_CLEAN_COOLDOWN)
+        {
+            return;
+        }
+        if !should_auto_clean(&self.stats, self.settings.auto_clean_above_percent) {
+            return;
+        }
+        self.start_clean(ctx, true);
     }
 
     fn poll_cleaner(&mut self, ctx: &egui::Context) {
@@ -146,6 +380,7 @@ impl RamPilotApp {
                     self.stats = after;
                     self.last_stats_at = Instant::now();
                 }
+                self.last_clean_auto = self.clean_is_auto;
                 self.last_clean = Some(report);
                 self.cleaning = false;
                 self.clean_rx = None;
@@ -160,216 +395,1053 @@ impl RamPilotApp {
         }
     }
 
-    fn ui_header(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if let Some(tex) = &self.icon {
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                    tex.id(),
-                    egui::vec2(36.0, 36.0),
-                )));
+    fn handle_hotkeys(&mut self, ctx: &egui::Context) {
+        let Some(manager) = &self.hotkeys else {
+            return;
+        };
+        let triggered = manager.triggered();
+        let results = manager.take_results();
+        for (hotkey, ok) in results {
+            if self.hotkey_pending != Some(hotkey) {
+                // Устаревший ответ (например, снятие старого сочетания при записи).
+                continue;
             }
-            ui.add_space(2.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(bold("RAM PILOT", 19.0, TEXT));
-                ui.label(text("память под контролем", 12.0, DIM));
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (dot, label) = if self.is_admin {
-                    (OK, "права администратора")
-                } else {
-                    (WARN, "без прав администратора")
+            self.hotkey_pending = None;
+            if ok {
+                self.hotkey_applied = hotkey;
+                self.hotkey_error = false;
+                self.settings.clean_hotkey = hotkey;
+            } else {
+                // Не вышло — сочетания нет, показываем ошибку и предлагаем другое.
+                self.hotkey_applied = Hotkey::OFF;
+                self.hotkey_error = true;
+                self.settings.clean_hotkey = Hotkey::OFF;
+            }
+            settings::save(&self.settings);
+        }
+        if triggered {
+            self.request_clean(ctx);
+        }
+    }
+
+    /// Начать запись нового сочетания: старое на время записи снимаем,
+    /// чтобы его же нажатие дошло до окна, а не сработало как горячая клавиша.
+    fn start_hotkey_record(&mut self) {
+        if self.hotkey_recording || self.hotkeys.is_none() || self.hotkey_pending.is_some() {
+            return;
+        }
+        self.hotkey_recording = true;
+        self.hotkey_record_hint = false;
+        self.hotkey_error = false;
+        hotkey::snapshot_keys(&mut self.hotkey_keys_down);
+        if !self.hotkey_applied.is_off() {
+            if let Some(manager) = &self.hotkeys {
+                manager.set(Hotkey::OFF);
+            }
+        }
+    }
+
+    fn cancel_hotkey_record(&mut self) {
+        if !self.hotkey_recording {
+            return;
+        }
+        self.hotkey_recording = false;
+        self.hotkey_record_hint = false;
+        if !self.hotkey_applied.is_off() && self.hotkey_pending.is_none() {
+            if let Some(manager) = &self.hotkeys {
+                self.hotkey_pending = Some(self.hotkey_applied);
+                manager.set(self.hotkey_applied);
+            }
+        }
+    }
+
+    /// Пока идёт запись — ловим первое нажатие: Esc отменяет, подходящее
+    /// сочетание сразу назначается. Голые модификаторы игнорируем.
+    fn handle_hotkey_recorder(&mut self, ctx: &egui::Context) {
+        if !self.hotkey_recording {
+            return;
+        }
+        let mut cancel = false;
+        let mut chosen = None;
+        let mut plain_key = false;
+        ctx.input(|i| {
+            for event in &i.events {
+                let egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
                 };
-                egui::Frame::new()
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0, CARD_BORDER))
-                    .corner_radius(20)
-                    .inner_margin(egui::Margin::symmetric(12, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(8.0, 8.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().circle_filled(rect.center(), 3.5, dot);
-                            ui.label(text(label, 12.0, MUTED));
-                        });
-                    });
+                // Физическая клавиша не зависит от раскладки и AltGr-сочетаний.
+                let key = physical_key.unwrap_or(*key);
+                if key == egui::Key::Escape {
+                    cancel = true;
+                    break;
+                }
+                if let Some(hotkey) = Hotkey::from_egui(key, modifiers) {
+                    chosen = Some(hotkey);
+                    break;
+                }
+                if hotkey::is_mappable(key) {
+                    plain_key = true;
+                }
+            }
+        });
+        // Запасной путь: сочетание, занятое другой программой, не приходит
+        // в окно событиями клавиатуры — смотрим физическое состояние клавиш.
+        if !cancel && chosen.is_none() && !plain_key {
+            let (esc, fresh) = hotkey::newly_pressed(&mut self.hotkey_keys_down);
+            if esc {
+                cancel = true;
+            } else if !fresh.is_empty() {
+                let mods = hotkey::held_modifiers();
+                for vk in fresh {
+                    if let Some(hotkey) = hotkey::from_vk(vk, mods) {
+                        chosen = Some(hotkey);
+                        break;
+                    }
+                    plain_key = true;
+                }
+            }
+        }
+        if cancel {
+            self.cancel_hotkey_record();
+        } else if let Some(hotkey) = chosen {
+            self.hotkey_recording = false;
+            self.hotkey_record_hint = false;
+            self.choose_hotkey(hotkey);
+        } else if plain_key {
+            self.hotkey_record_hint = true;
+        }
+        if self.hotkey_recording {
+            // Пока идёт запись — опрашиваем клавиатуру каждый кадр.
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn choose_hotkey(&mut self, hotkey: Hotkey) {
+        if self.hotkeys.is_none() || self.hotkey_pending.is_some() {
+            return;
+        }
+        let Some(manager) = &self.hotkeys else {
+            return;
+        };
+        self.hotkey_error = false;
+        self.hotkey_record_hint = false;
+        self.hotkey_pending = Some(hotkey);
+        manager.set(hotkey);
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() || self.update.busy() {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        self.update_modal = false;
+        self.update_rx = Some(update::spawn_update(ctx.clone()));
+        ctx.request_repaint();
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.update_rx.take() else {
+            return;
+        };
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        for event in events {
+            match event {
+                UpdateEvent::NoUpdates => {
+                    self.update = UpdateState::NoUpdates;
+                    self.update_modal = true;
+                }
+                UpdateEvent::Downloading { version, total } => {
+                    self.update = UpdateState::Downloading {
+                        version,
+                        downloaded: 0,
+                        total,
+                    };
+                    self.update_modal = true;
+                }
+                UpdateEvent::Progress { downloaded } => {
+                    if let UpdateState::Downloading {
+                        downloaded: current,
+                        ..
+                    } = &mut self.update
+                    {
+                        *current = downloaded;
+                    }
+                }
+                UpdateEvent::Installing { version } => {
+                    self.update = UpdateState::Installing { version };
+                }
+                UpdateEvent::Ready { version, exe } => match update::install_update(&exe) {
+                    Ok(_) => {
+                        // Новая версия уже запущена — эта копия закрывается.
+                        self.update = UpdateState::Idle;
+                        self.update_modal = false;
+                        self.update_rx = None;
+                        self.exit_requested = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
+                    Err(detail) => {
+                        self.update = UpdateState::Failed {
+                            title: format!("Не удалось установить обновление {version}"),
+                            detail,
+                        };
+                        self.update_modal = true;
+                    }
+                },
+                UpdateEvent::Failed { title, detail } => {
+                    self.update = UpdateState::Failed { title, detail };
+                    self.update_modal = true;
+                }
+            }
+        }
+        if self.update_rx.is_none() && self.update.busy() {
+            if disconnected {
+                let title = match self.update {
+                    UpdateState::Checking => "Не удалось проверить обновления",
+                    UpdateState::Installing { .. } => "Не удалось установить обновление",
+                    _ => "Не удалось скачать обновление",
+                };
+                self.update = UpdateState::Failed {
+                    title: title.to_owned(),
+                    detail: "Фоновая задача неожиданно завершилась.".to_owned(),
+                };
+                self.update_modal = true;
+            } else {
+                self.update_rx = Some(rx);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    // ── Верхняя строка: иконка и вкладки ─────────────────────────────
+
+    fn ui_top(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
+            if let Some(icon) = &self.icon {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(HEADER_HEIGHT, HEADER_HEIGHT),
+                    egui::Sense::hover(),
+                );
+                ui.painter().image(
+                    icon.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            let gap = 2.0;
+            let available = ui.available_width();
+            let widths = tab_widths(ui, available, gap);
+            ui.spacing_mut().item_spacing.x = gap;
+            for (page, width) in Page::ALL.into_iter().zip(widths) {
+                if tab_button(ui, page.title(), page == self.page, width).clicked()
+                    && page != self.page
+                {
+                    self.open_page(ctx, page);
+                }
+            }
+        });
+        hline(ui, BORDER);
+    }
+
+    // ── Вкладка «Память» ──────────────────────────────────────────────
+
+    fn ui_main(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let stats = self.stats;
+
+        usage_block(
+            ui,
+            "Физическая память",
+            stats.total,
+            stats.used,
+            stats.used_percent(),
+        );
+        ui.add_space(BLOCK_GAP);
+        usage_block(
+            ui,
+            "Файл подкачки",
+            stats.pagefile_total,
+            stats.pagefile_used,
+            stats.pagefile_percent(),
+        );
+        ui.add_space(BLOCK_GAP);
+        usage_block(
+            ui,
+            "Системный кэш",
+            stats.cache_total,
+            stats.cache_used,
+            stats.cache_percent(),
+        );
+
+        ui.add_space(20.0);
+        let label = if self.cleaning {
+            "Чищу…"
+        } else {
+            "Быстрая очистка"
+        };
+        let width = ui.available_width();
+        if primary_button_wide(ui, label, !self.cleaning, width, 30.0).clicked() {
+            self.request_clean(ctx);
+        }
+
+        ui.add_space(7.0);
+        if self.cleaning {
+            ui.label(text("Очищаю рабочие наборы и standby-кэш…", 10.5, MUTED));
+        } else if let Some(report) = &self.last_clean {
+            let (message, color) = clean_message(report, self.last_clean_auto);
+            ui.add(egui::Label::new(text(message, 10.5, color)).wrap());
+        }
+    }
+
+    // ── Вкладка «Процессы» ────────────────────────────────────────────
+
+    fn ui_processes(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        let search_id = egui::Id::unique("process_search");
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
+            ctx.memory_mut(|m| m.request_focus(search_id));
+        }
+
+        let width = ui.available_width();
+        self.ui_search(ui, width, search_id);
+        ui.add_space(7.0);
+
+        let visible = self.filtered_processes();
+        let total = self.processes.len();
+
+        // Таблица: колонки не заезжают под полосу прокрутки.
+        let table_w = (ui.available_width() - 9.0).max(200.0);
+        let (mem_w, col_gap) = (70.0, 8.0);
+        let name_w = (table_w - mem_w - col_gap).max(100.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = col_gap;
+            cell(ui, name_w, 17.0, Align::LEFT, |ui| {
+                ui.label(semi("Процесс", 10.0, MUTED));
             });
+            cell(ui, mem_w, 17.0, Align::RIGHT, |ui| {
+                ui.label(semi("Память", 10.0, MUTED));
+            });
+        });
+        ui.add_space(2.0);
+        hline(ui, BORDER);
+        ui.add_space(2.0);
+
+        let list_h = ui.available_height().max(60.0);
+        let mut terminate: Option<(u32, String)> = None;
+
+        if total == 0 {
+            // Пустое состояние: снимок процессов не получился.
+            ui.add_space(14.0);
+            ui.label(semi("Не удалось получить список процессов", 11.5, TEXT));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(text(
+                    "Windows не вернул данные о процессах. Список обновится автоматически.",
+                    10.5,
+                    MUTED,
+                ))
+                .wrap(),
+            );
+        } else if visible.is_empty() {
+            // Пустое состояние: поиск ничего не нашёл.
+            ui.add_space(14.0);
+            ui.label(semi("Ничего не найдено", 11.5, TEXT));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(text(
+                    format!(
+                        "По названию «{}» среди процессов ничего нет.",
+                        self.process_query.trim()
+                    ),
+                    10.5,
+                    MUTED,
+                ))
+                .wrap(),
+            );
+            ui.add_space(10.0);
+            if ghost_button(ui, "Сбросить поиск", 22.0).clicked() {
+                self.process_query.clear();
+            }
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("processes_scroll")
+                .auto_shrink([false, false])
+                .max_height(list_h)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for process in &visible {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(table_w, ROW_HEIGHT),
+                            egui::Sense::click(),
+                        );
+                        if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(3), SURFACE);
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Завершить процесс").clicked() {
+                                terminate = Some((process.pid, process.name.clone()));
+                                ui.close();
+                            }
+                        });
+                        let mut row = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        row.spacing_mut().item_spacing.x = col_gap;
+                        cell(&mut row, name_w, ROW_HEIGHT, Align::LEFT, |ui| {
+                            ui.add(egui::Label::new(text(&process.name, 11.5, TEXT)).truncate());
+                        });
+                        cell(&mut row, mem_w, ROW_HEIGHT, Align::RIGHT, |ui| {
+                            ui.label(semi(fmt_bytes(process.working_set), 11.0, TEXT));
+                        });
+                    }
+                });
+        }
+
+        if let Some((pid, name)) = terminate {
+            match processes::terminate(pid) {
+                Ok(()) => self.refresh_processes(),
+                Err(reason) => self.process_error = Some((name, reason)),
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn ui_search(&mut self, ui: &mut egui::Ui, width: f32, search_id: egui::Id) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::hover());
+        let focused = ui.memory(|m| m.has_focus(search_id));
+        let radius = CornerRadius::same(RADIUS);
+
+        ui.painter().rect_filled(rect, radius, SURFACE);
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, if focused { ACCENT } else { BORDER }),
+            egui::StrokeKind::Inside,
+        );
+
+        let has_query = !self.process_query.is_empty();
+        let clear_w = if has_query { 24.0 } else { 0.0 };
+        let edit_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 9.0, rect.top() + 3.0),
+            egui::pos2(rect.right() - 4.0 - clear_w, rect.bottom() - 3.0),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(edit_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child.add(
+            egui::TextEdit::singleline(&mut self.process_query)
+                .id(search_id)
+                .hint_text(RichText::new("Поиск по названию").size(11.0).color(DIM))
+                .font(egui::TextStyle::Body)
+                .text_color(TEXT)
+                .frame(egui::Frame::NONE)
+                .margin(egui::Margin::ZERO)
+                .desired_width(edit_rect.width()),
+        );
+
+        if has_query {
+            let center = egui::pos2(rect.right() - 13.0, rect.center().y);
+            let hit = egui::Rect::from_center_size(center, egui::vec2(20.0, 20.0));
+            let resp = ui
+                .interact(
+                    hit,
+                    ui.make_persistent_id("clear_search"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let color = if resp.hovered() { TEXT } else { MUTED };
+            let s = 3.2;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(center.x - s, center.y - s),
+                    egui::pos2(center.x + s, center.y + s),
+                ],
+                Stroke::new(1.3, color),
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(center.x - s, center.y + s),
+                    egui::pos2(center.x + s, center.y - s),
+                ],
+                Stroke::new(1.3, color),
+            );
+            if resp.clicked() {
+                self.process_query.clear();
+            }
+        }
+    }
+
+    // ── Вкладка «Настройки» ───────────────────────────────────────────
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let gap = 4.0;
+        let natural: Vec<f32> = SettingsPage::ALL
+            .iter()
+            .map(|section| galley(ui, semi(section.title(), 10.5, TEXT)).size().x + 10.0)
+            .collect();
+        let total: f32 = natural.iter().sum::<f32>() + gap * 3.0;
+        let available = ui.available_width();
+        let scale = if total > available {
+            (available - gap * 3.0).max(1.0) / (total - gap * 3.0)
+        } else {
+            1.0
+        };
+        let mut selected = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (section, need) in SettingsPage::ALL.into_iter().zip(natural) {
+                let width = (need * scale).floor();
+                if chip(ui, section.title(), self.settings_page == section, width).clicked()
+                    && self.settings_page != section
+                {
+                    selected = Some(section);
+                }
+            }
+        });
+        if let Some(section) = selected {
+            self.settings_page = section;
+            ctx.request_repaint();
+        }
+        ui.add_space(11.0);
+        match self.settings_page {
+            SettingsPage::General => self.ui_settings_general(ui),
+            SettingsPage::Appearance => self.ui_settings_appearance(ui),
+            SettingsPage::Tray => {
+                ui.label(text("Пока что пусто.", 11.0, DIM));
+            }
+            SettingsPage::Cleaning => self.ui_settings_cleaning(ui),
+        }
+    }
+
+    fn ui_settings_general(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+
+        changed |= checkbox(
+            ui,
+            &mut self.settings.always_on_top,
+            "Поверх остальных окон",
+        )
+        .on_hover_text("Окно RAM Pilot всегда будет выше других окон.")
+        .changed();
+        ui.add_space(4.0);
+
+        let mut autostart = self.autostart_enabled;
+        if checkbox(ui, &mut autostart, "Запуск при загрузке системы")
+            .on_hover_text("Добавляет RAM Pilot в автозагрузку Windows.")
+            .changed()
+        {
+            if autostart::set(autostart) {
+                self.autostart_enabled = autostart;
+                self.autostart_error = false;
+            } else {
+                self.autostart_error = true;
+            }
+        }
+        ui.add_space(4.0);
+
+        changed |= checkbox(
+            ui,
+            &mut self.settings.start_minimized,
+            "Запускать свёрнутой",
+        )
+        .on_hover_text("При запуске окно не показывается — программа сразу живёт в трее.")
+        .changed();
+        ui.add_space(4.0);
+
+        changed |= checkbox(
+            ui,
+            &mut self.settings.confirm_clean,
+            "Спрашивать подтверждение очистки",
+        )
+        .on_hover_text(
+            "Перед ручной очисткой памяти (кнопка, трей или горячая клавиша) \
+             программа спросит подтверждение.",
+        )
+        .changed();
+
+        if self.autostart_error {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(text(
+                    "Ошибка: не удалось изменить автозапуск. Проверь доступ к реестру \
+                     (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).",
+                    11.0,
+                    TEXT,
+                ))
+                .wrap(),
+            );
+        }
+
+        ui.add_space(13.0);
+        hline(ui, BORDER);
+        ui.add_space(11.0);
+
+        ui.horizontal(|ui| {
+            ui.label(text("Язык интерфейса", 11.5, TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(semi("Русский", 11.0, MUTED));
+            });
+        });
+
+        if changed {
+            self.save_settings();
+        }
+    }
+
+    fn ui_settings_appearance(&mut self, ui: &mut egui::Ui) {
+        let changed = checkbox(
+            ui,
+            &mut self.settings.transparent_background,
+            "Использовать прозрачный фон",
+        )
+        .on_hover_text(
+            "Фон окна становится полупрозрачным — сквозь него видно рабочий стол. \
+             Текст и элементы остаются читаемыми.",
+        )
+        .changed();
+        if changed {
+            self.save_settings();
+        }
+    }
+
+    fn ui_settings_cleaning(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        let auto_was = self.settings.auto_clean;
+
+        section_title(ui, "Горячие клавиши");
+        ui.add_space(7.0);
+        let recording = self.hotkey_recording;
+        let shown = if recording {
+            Hotkey::OFF
+        } else {
+            self.hotkey_pending.unwrap_or(self.settings.clean_hotkey)
+        };
+        let can_edit = self.hotkeys.is_some() && self.hotkey_pending.is_none();
+        let field_text = if recording {
+            "Нажмите сочетание…".to_owned()
+        } else {
+            shown.label()
+        };
+        let (mut start_record, mut cancel_record, mut clear) = (false, false, false);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(text("Очистка памяти:", 11.5, TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if recording || !shown.is_off() {
+                    let hint = if recording {
+                        "Отмена (Esc)"
+                    } else {
+                        "Убрать сочетание"
+                    };
+                    if icon_button_x(ui, can_edit).on_hover_text(hint).clicked() {
+                        if recording {
+                            cancel_record = true;
+                        } else {
+                            clear = true;
+                        }
+                    }
+                }
+                let field = hotkey_field(ui, &field_text, recording, can_edit, 128.0);
+                if can_edit {
+                    let hint = if recording {
+                        "Esc — отмена"
+                    } else {
+                        "Нажми, чтобы назначить сочетание клавиш"
+                    };
+                    if field.on_hover_text(hint).clicked() {
+                        if recording {
+                            cancel_record = true;
+                        } else {
+                            start_record = true;
+                        }
+                    }
+                }
+            });
+        });
+        if start_record {
+            self.start_hotkey_record();
+        } else if cancel_record {
+            self.cancel_hotkey_record();
+        } else if clear {
+            self.choose_hotkey(Hotkey::OFF);
+        }
+
+        ui.add_space(5.0);
+        if self.hotkey_error {
+            ui.add(
+                egui::Label::new(text(
+                    "Ошибка: не удалось назначить сочетание — возможно, его уже занимает \
+                     другая программа. Назначь другое.",
+                    11.0,
+                    TEXT,
+                ))
+                .wrap(),
+            );
+        } else if self.hotkeys.is_none() {
+            ui.label(text(
+                "Ошибка: не удалось запустить обработчик горячих клавиш.",
+                11.0,
+                TEXT,
+            ));
+        } else if recording {
+            let (message, color) = if self.hotkey_record_hint {
+                (
+                    "Нужен модификатор: Ctrl, Alt или Shift (или клавиша F1–F24).",
+                    MUTED,
+                )
+            } else {
+                ("Нажми сочетание… Esc — отмена.", DIM)
+            };
+            ui.label(text(message, 10.5, color));
+        }
+
+        ui.add_space(13.0);
+        hline(ui, BORDER);
+        ui.add_space(11.0);
+
+        section_title(ui, "Автоочистка");
+        ui.add_space(7.0);
+        changed |= checkbox(
+            ui,
+            &mut self.settings.auto_clean,
+            "Чистить при занятости выше",
+        )
+        .changed();
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            ui.add_enabled_ui(self.settings.auto_clean, |ui| {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.settings.auto_clean_above_percent)
+                            .range(Settings::MIN_PERCENT..=Settings::MAX_PERCENT)
+                            .speed(1.0)
+                            .suffix("%"),
+                    )
+                    .changed();
+            });
+            ui.label(text(
+                "занятой ОЗУ",
+                11.0,
+                if self.settings.auto_clean { MUTED } else { DIM },
+            ));
+        });
+        if changed {
+            self.settings.clamp();
+            if !auto_was && self.settings.auto_clean {
+                // Включили автоочистку — пусть сработает сразу, если память уже забита.
+                self.last_auto_clean_at = None;
+            }
+            settings::save(&self.settings);
+        }
+    }
+
+    // ── Вкладка «О программе» ─────────────────────────────────────────
+
+    fn ui_about(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if let Some(icon) = &self.icon {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(52.0, 52.0), egui::Sense::hover());
+                ui.painter().image(
+                    icon.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            ui.vertical(|ui| {
+                ui.add_space(7.0);
+                ui.label(bold("RAM Pilot", 18.0, TEXT));
+                ui.add_space(1.0);
+                ui.label(text(
+                    format!("Версия {} · лицензия MIT", env!("CARGO_PKG_VERSION")),
+                    10.5,
+                    MUTED,
+                ));
+            });
+        });
+        ui.add_space(9.0);
+        ui.add(
+            egui::Label::new(text(
+                "Умный клинер оперативной памяти для Windows. Открытый исходный код, \
+                 без рекламы и телеметрии.",
+                11.0,
+                MUTED,
+            ))
+            .wrap(),
+        );
+        ui.add_space(11.0);
+        hline(ui, BORDER);
+        ui.add_space(3.0);
+
+        let github = action_row(
+            ui,
+            "GitHub программы",
+            "semetriya/ram-pilot",
+            ACCENT,
+            ACCENT_HOVER,
+            true,
+        );
+        if github.clicked() {
+            ctx.open_url(egui::OpenUrl::new_tab(update::REPO_URL));
+        }
+        ui.add_space(2.0);
+
+        let (value, value_color, enabled) = match &self.update {
+            UpdateState::Checking => ("Проверяю…".to_owned(), MUTED, false),
+            UpdateState::Downloading {
+                downloaded, total, ..
+            } => {
+                let percent = total
+                    .filter(|total| *total > 0)
+                    .map(|total| format!(" {}%", (downloaded * 100 / total).min(100)))
+                    .unwrap_or_default();
+                (format!("Скачиваю…{percent}"), MUTED, false)
+            }
+            UpdateState::Installing { .. } => ("Устанавливаю…".to_owned(), MUTED, false),
+            _ => ("Проверить наличие обновления".to_owned(), ACCENT, true),
+        };
+        let hover_color = if enabled { ACCENT_HOVER } else { value_color };
+        let check = action_row(ui, "Обновления", &value, value_color, hover_color, enabled);
+        if check.clicked() {
+            self.start_update_check(ctx);
+        }
+
+        ui.add_space((ui.available_height() - 16.0).max(8.0));
+        ui.vertical_centered(|ui| {
+            ui.label(text("© 2026 semetriya · MIT", 10.0, DIM));
         });
     }
 
-    fn ui_memory_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let stats = self.stats;
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(semi("ОПЕРАТИВНАЯ ПАМЯТЬ", 11.0, DIM));
+    // ── Всплывающие окна ──────────────────────────────────────────────
+
+    fn show_modals(&mut self, ctx: &egui::Context) {
+        if self.confirm_clean_open {
+            self.modal_confirm_clean(ctx);
+        }
+        if self.process_error.is_some() {
+            self.modal_process_error(ctx);
+        }
+        if self.update_modal {
+            self.modal_update(ctx);
+        }
+    }
+
+    fn modal_process_error(&mut self, ctx: &egui::Context) {
+        let Some((name, reason)) = &self.process_error else {
+            return;
+        };
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::unique("process_error"))
+            .frame(modal_frame())
+            .backdrop_color(Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                ui.set_width(232.0);
+                ui.label(semi("Не удалось завершить процесс", 12.5, TEXT));
+                ui.add_space(5.0);
+                ui.add(
+                    egui::Label::new(text(
+                        format!("Ошибка: не удалось завершить «{name}» — {reason}."),
+                        10.5,
+                        TEXT,
+                    ))
+                    .wrap(),
+                );
+                ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(semi(format!("{:.0}%", stats.used_percent()), 13.0, TEXT));
-                    ui.label(text("занято", 12.0, MUTED));
-                });
-            });
-
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(bold(fmt_bytes(stats.used), 38.0, TEXT));
-                ui.label(text(format!("из {}", fmt_bytes(stats.total)), 15.5, MUTED));
-            });
-
-            ui.add_space(6.0);
-            usage_bar(ui, &stats, 22.0);
-
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                legend(ui, ACTIVE, "Активная", stats.active);
-                legend(ui, STANDBY, "Standby-кэш", stats.standby);
-                legend(ui, MODIFIED, "Изменённые", stats.modified);
-                legend(ui, FREE_DOT, "Свободно", stats.free);
-            });
-
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(text("Можно освободить", 12.0, MUTED))
-                        .on_hover_text(
-                            "Standby-кэш и изменённые страницы: их можно вытеснить \
-                             или сбросить в файл подкачки без потери данных.",
-                        );
-                    ui.label(bold(format!("≈ {}", fmt_bytes(stats.reclaimable())), 21.0, TEXT));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if self.cleaning {
-                        "Чищу…"
-                    } else {
-                        "Очистить память"
-                    };
-                    let button = egui::Button::new(semi(label, 15.0, BTN_TEXT))
-                        .fill(if self.cleaning { STANDBY } else { ACTIVE })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(10)
-                        .min_size(egui::vec2(196.0, 42.0));
-                    if ui.add_enabled(!self.cleaning, button).clicked() {
-                        self.start_clean(ctx);
+                    if ghost_button(ui, "Закрыть", 24.0).clicked() {
+                        close = true;
                     }
                 });
             });
-
-            if self.cleaning {
-                ui.add_space(6.0);
-                ui.label(text("Чищу рабочие наборы и standby-кэш…", 12.5, MUTED));
-            } else if let Some(report) = &self.last_clean {
-                ui.add_space(6.0);
-                let (message, color) = clean_message(report);
-                ui.label(text(message, 12.5, color));
-            }
-        });
+        if close || response.should_close() {
+            self.process_error = None;
+        }
     }
 
-    fn ui_processes_card(&mut self, ui: &mut egui::Ui) {
-        let card_height = ui.available_height().max(200.0);
-        egui::Frame::new()
-            .fill(CARD)
-            .stroke(Stroke::new(1.0, CARD_BORDER))
-            .corner_radius(16)
-            .inner_margin(18)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height((card_height - 36.0).max(120.0));
-
+    fn modal_confirm_clean(&mut self, ctx: &egui::Context) {
+        let mut decision: Option<bool> = None;
+        let response = egui::Modal::new(egui::Id::unique("confirm_clean"))
+            .frame(modal_frame())
+            .backdrop_color(Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                ui.set_width(240.0);
+                ui.label(semi("Очистить память?", 12.5, TEXT));
+                ui.add_space(5.0);
+                ui.add(
+                    egui::Label::new(text(
+                        "Освободить standby-кэш и рабочие наборы фоновых процессов?",
+                        10.5,
+                        MUTED,
+                    ))
+                    .wrap(),
+                );
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    ui.label(semi("ТОП ПРОЦЕССОВ ПО ПАМЯТИ", 11.0, DIM));
+                    if ghost_button(ui, "Отмена", 26.0).clicked() {
+                        decision = Some(false);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(text(format!("показано {}", self.processes.len()), 11.5, DIM));
+                        if primary_button(ui, "Очистить", !self.cleaning).clicked() {
+                            decision = Some(true);
+                        }
                     });
                 });
-                ui.add_space(8.0);
-
-                let name_w = (ui.available_width() - 196.0).max(160.0);
-                egui::Grid::new("processes_header")
-                    .num_columns(3)
-                    .spacing([16.0, 0.0])
-                    .show(ui, |ui| {
-                        ui.add_sized(
-                            [name_w, 18.0],
-                            egui::Label::new(semi("ПРОЦЕСС", 10.5, DIM)),
-                        );
-                        ui.add_sized(
-                            [52.0, 18.0],
-                            egui::Label::new(semi("PID", 10.5, DIM)).halign(Align::RIGHT),
-                        );
-                        ui.add_sized(
-                            [96.0, 18.0],
-                            egui::Label::new(semi("ПАМЯТЬ", 10.5, DIM)).halign(Align::RIGHT),
-                        );
-                        ui.end_row();
-                    });
-                ui.add_space(4.0);
-
-                let list_height = ui.available_height();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(list_height)
-                    .show(ui, |ui| {
-                        egui::Grid::new("processes_rows")
-                            .num_columns(3)
-                            .spacing([16.0, 0.0])
-                            .show(ui, |ui| {
-                                for process in &self.processes {
-                                    ui.add_sized(
-                                        [name_w, 27.0],
-                                        egui::Label::new(text(&process.name, 13.5, TEXT))
-                                            .truncate(),
-                                    );
-                                    ui.add_sized(
-                                        [52.0, 27.0],
-                                        egui::Label::new(text(
-                                            process.pid.to_string(),
-                                            12.5,
-                                            MUTED,
-                                        ))
-                                        .halign(Align::RIGHT),
-                                    );
-                                    ui.add_sized(
-                                        [96.0, 27.0],
-                                        egui::Label::new(semi(
-                                            fmt_bytes(process.working_set),
-                                            13.5,
-                                            TEXT,
-                                        ))
-                                        .halign(Align::RIGHT),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                    });
             });
+
+        if decision == Some(true) {
+            self.confirm_clean_open = false;
+            self.start_clean(ctx, false);
+        } else if decision == Some(false) || response.should_close() {
+            self.confirm_clean_open = false;
+        }
+    }
+
+    fn modal_update(&mut self, ctx: &egui::Context) {
+        let state = self.update.clone();
+        let mut close = false;
+
+        let response = egui::Modal::new(egui::Id::unique("update_modal"))
+            .frame(modal_frame())
+            .backdrop_color(Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                ui.set_width(232.0);
+                match &state {
+                    UpdateState::NoUpdates => {
+                        ui.add(
+                            egui::Label::new(text("Пока что нет обновлений", 12.0, TEXT)).wrap(),
+                        );
+                        ui.add_space(12.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_button(ui, "Закрыть", 24.0).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    UpdateState::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                    } => {
+                        ui.label(semi(format!("Вышла версия {version}"), 12.5, TEXT));
+                        ui.add_space(5.0);
+                        ui.add(egui::Label::new(text("Скачиваю обновление…", 10.5, MUTED)).wrap());
+                        ui.add_space(9.0);
+                        let bar_width = ui.available_width();
+                        progress_bar(ui, *downloaded, *total, bar_width);
+                        ui.add_space(5.0);
+                        let status = match total {
+                            Some(total) if *total > 0 => {
+                                format!("{} из {} МБ", fmt_mb(*downloaded), fmt_mb(*total))
+                            }
+                            _ => format!("{} МБ", fmt_mb(*downloaded)),
+                        };
+                        ui.label(text(status, 10.5, DIM));
+                    }
+                    UpdateState::Installing { version } => {
+                        ui.label(semi(format!("Вышла версия {version}"), 12.5, TEXT));
+                        ui.add_space(5.0);
+                        ui.add(
+                            egui::Label::new(text(
+                                "Устанавливаю обновление и перезапускаю RAM Pilot…",
+                                10.5,
+                                MUTED,
+                            ))
+                            .wrap(),
+                        );
+                    }
+                    UpdateState::Failed { title, detail } => {
+                        ui.add(egui::Label::new(semi(title.clone(), 12.5, TEXT)).wrap());
+                        ui.add_space(5.0);
+                        ui.add(egui::Label::new(text(detail.clone(), 10.5, MUTED)).wrap());
+                        ui.add_space(12.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_button(ui, "Закрыть", 24.0).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    UpdateState::Checking | UpdateState::Idle => {
+                        close = true;
+                    }
+                }
+            });
+
+        if close || response.should_close() {
+            self.update_modal = false;
+            if !self.update.busy() {
+                self.update = UpdateState::Idle;
+            }
+        }
     }
 }
 
 impl eframe::App for RamPilotApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_tray(ctx);
+        self.handle_hotkeys(ctx);
+        self.handle_hotkey_recorder(ctx);
         self.poll_cleaner(ctx);
+        self.poll_update(ctx);
 
         let now = Instant::now();
         if now.duration_since(self.last_stats_at) >= REFRESH_STATS {
             self.stats = memory::collect();
             self.last_stats_at = now;
         }
+
+        // «Поверх остальных окон» применяем, когда настройка изменилась.
+        if self.applied_on_top != self.settings.always_on_top {
+            self.applied_on_top = self.settings.always_on_top;
+            let level = if self.applied_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        }
+
+        self.maybe_auto_clean(ctx, now);
         self.sync_tray_tooltip();
-        if self
-            .last_processes_at
-            .is_none_or(|t| now.duration_since(t) >= REFRESH_PROCESSES)
+
+        if self.page == Page::Processes
+            && self
+                .last_processes_at
+                .is_none_or(|t| now.duration_since(t) >= REFRESH_PROCESSES)
         {
-            self.processes = processes::top_by_memory(TOP_PROCESSES);
-            self.last_processes_at = Some(now);
+            self.refresh_processes();
         }
 
         // Плавное обновление цифр, даже если мышь не двигается.
@@ -378,19 +1450,38 @@ impl eframe::App for RamPilotApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let margin = egui::Margin {
+            left: PANEL_MARGIN_X,
+            right: PANEL_MARGIN_X,
+            top: PANEL_MARGIN_TOP,
+            bottom: PANEL_MARGIN_BOTTOM,
+        };
+        let fill = if self.settings.transparent_background {
+            BG_TRANSPARENT
+        } else {
+            BG
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(22))
+            .frame(egui::Frame::new().fill(fill).inner_margin(margin))
             .show(ui, |ui| {
-                self.ui_header(ui);
-                ui.add_space(14.0);
-                self.ui_memory_card(ui, &ctx);
-                ui.add_space(14.0);
-                self.ui_processes_card(ui);
+                self.ui_top(ui, &ctx);
+                ui.add_space(11.0);
+                match self.page {
+                    Page::Memory => self.ui_main(ui, &ctx),
+                    Page::Processes => self.ui_processes(ui, &ctx),
+                    Page::Settings => self.ui_settings(ui, &ctx),
+                    Page::About => self.ui_about(ui, &ctx),
+                }
             });
+        self.show_modals(&ctx);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        BG.to_normalized_gamma_f32()
+        if self.settings.transparent_background {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            BG.to_normalized_gamma_f32()
+        }
     }
 }
 
@@ -415,110 +1506,603 @@ fn setup_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
     visuals.window_fill = BG;
-    visuals.extreme_bg_color = CARD;
-    visuals.faint_bg_color = Color32::from_rgb(21, 23, 28);
+    visuals.window_stroke = Stroke::new(1.0, BORDER_STRONG);
+    visuals.window_corner_radius = CornerRadius::same(6);
+    visuals.menu_corner_radius = CornerRadius::same(4);
+    visuals.extreme_bg_color = SURFACE;
+    visuals.text_edit_bg_color = Some(SURFACE);
+    visuals.faint_bg_color = Color32::from_rgb(37, 39, 44);
     visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = Color32::from_rgb(58, 64, 74);
+    visuals.selection.bg_fill = Color32::from_rgb(48, 86, 150);
     visuals.selection.stroke = Stroke::new(1.0, TEXT);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, CARD_BORDER);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(28, 31, 37);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 46, 54);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(56, 61, 71);
+    // В интерфейсе один акцент, поэтому служебные цвета egui тоже нейтральные.
+    visuals.hyperlink_color = ACCENT;
+    visuals.warn_fg_color = TEXT;
+    visuals.error_fg_color = TEXT;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.inactive.bg_fill = SURFACE;
+    visuals.widgets.inactive.weak_bg_fill = SURFACE;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, TEXT);
+    visuals.widgets.hovered.bg_fill = SURFACE_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5, TEXT);
+    visuals.widgets.active.bg_fill = SURFACE_ACTIVE;
+    visuals.widgets.active.weak_bg_fill = SURFACE_ACTIVE;
     ctx.set_visuals(visuals);
 
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        style.spacing.item_spacing = egui::vec2(7.0, 4.0);
+        style.spacing.button_padding = egui::vec2(8.0, 3.0);
+        style.spacing.interact_size.y = 21.0;
+        // Подсказки при наведении — почти сразу, а не через полсекунды.
+        style.interaction.tooltip_delay = 0.2;
+        // И не шире окна, иначе длинный текст обрезается по краю.
+        style.spacing.tooltip_width = 215.0;
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::new(11.0, egui::FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::new(11.0, egui::FontFamily::Proportional),
+        );
     });
 }
 
-fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, CARD_BORDER))
-        .corner_radius(16)
-        .inner_margin(18)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add_contents(ui);
-        });
+fn load_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let image = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .ok()?
+        .into_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    Some(ctx.load_texture("ram-pilot-icon", color_image, egui::TextureOptions::LINEAR))
 }
 
-fn usage_bar(ui: &mut egui::Ui, stats: &MemoryStats, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
-    let painter = ui.painter();
-    let radius = CornerRadius::same(8);
-    painter.rect_filled(rect, radius, TRACK);
+// ── Виджеты ─────────────────────────────────────────────────────────────
 
-    let total = stats.total.max(1) as f64;
-    let mut x = rect.left();
-    for (bytes, color) in [
-        (stats.active, ACTIVE),
-        (stats.standby, STANDBY),
-        (stats.modified, MODIFIED),
-    ] {
-        if bytes == 0 {
-            continue;
+fn galley(ui: &egui::Ui, rich: RichText) -> std::sync::Arc<egui::Galley> {
+    egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    )
+}
+
+fn modal_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER_STRONG))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(13))
+}
+
+/// Ширины вкладок: по тексту с отступами; если места больше — делим поровну,
+/// если меньше — пропорционально сжимаем, чтобы все четыре влезли.
+fn tab_widths(ui: &egui::Ui, available: f32, gap: f32) -> [f32; 4] {
+    let natural: Vec<f32> = Page::ALL
+        .iter()
+        .map(|page| galley(ui, semi(page.title(), 11.0, TEXT)).size().x + 10.0)
+        .collect();
+    let gaps = gap * (natural.len() as f32 - 1.0);
+    let total: f32 = natural.iter().sum::<f32>() + gaps;
+    let mut widths = [0.0f32; 4];
+    if total <= available {
+        let extra = (available - total) / natural.len() as f32;
+        for (width, need) in widths.iter_mut().zip(&natural) {
+            *width = need + extra;
         }
-        let remaining = (rect.right() - x).max(0.0);
-        let mut width = (bytes as f64 / total) as f32 * rect.width();
-        if width > 0.0 {
-            width = width.clamp(2.0_f32.min(remaining), remaining);
+    } else {
+        let usable = (available - gaps).max(1.0);
+        let scale = usable / (total - gaps).max(1.0);
+        for (width, need) in widths.iter_mut().zip(&natural) {
+            *width = (need * scale).floor();
         }
-        if width <= 0.0 {
-            continue;
-        }
-        let seg = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(width, height));
-        let touches_left = (x - rect.left()).abs() < 0.5;
-        let touches_right = (x + width - rect.right()).abs() < 1.0;
-        let r = 8u8;
-        let rounding = CornerRadius {
-            nw: if touches_left { r } else { 0 },
-            sw: if touches_left { r } else { 0 },
-            ne: if touches_right { r } else { 0 },
-            se: if touches_right { r } else { 0 },
+    }
+    widths
+}
+
+fn tab_button(ui: &mut egui::Ui, label: &str, active: bool, width: f32) -> egui::Response {
+    let color = if active { TEXT } else { MUTED };
+    let rich = if active {
+        semi(label, 11.0, color)
+    } else {
+        text(label, 11.0, color)
+    };
+    let galley = galley(ui, rich);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, TAB_HEIGHT), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let radius = CornerRadius::same(RADIUS);
+    if active {
+        ui.painter().rect_filled(rect, radius, SURFACE);
+        let line = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 7.0, rect.bottom() - 2.0),
+            egui::pos2(rect.right() - 7.0, rect.bottom()),
+        );
+        ui.painter()
+            .rect_filled(line, CornerRadius::same(1), ACCENT);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, radius, SURFACE);
+    }
+
+    let pos = rect.center() - galley.size() / 2.0 - egui::vec2(0.0, 1.0);
+    ui.painter().galley(pos, galley, color);
+    resp
+}
+
+/// Главная кнопка на всю ширину: «Быстрая очистка».
+fn primary_button_wide(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    width: f32,
+    height: f32,
+) -> egui::Response {
+    let fg = if enabled { ON_ACCENT } else { MUTED };
+    let galley = galley(ui, semi(label, 11.5, fg));
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let fill = if !enabled {
+        SURFACE_ACTIVE
+    } else if resp.is_pointer_button_down_on() {
+        ACCENT_ACTIVE
+    } else if resp.hovered() {
+        ACCENT_HOVER
+    } else {
+        ACCENT
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(RADIUS), fill);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, fg);
+    resp
+}
+
+/// Основная кнопка обычного размера (для диалогов).
+fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    let fg = if enabled { ON_ACCENT } else { MUTED };
+    let galley = galley(ui, semi(label, 11.5, fg));
+    let width = (galley.size().x + 28.0).max(96.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 26.0), sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let fill = if !enabled {
+        SURFACE_ACTIVE
+    } else if resp.is_pointer_button_down_on() {
+        ACCENT_ACTIVE
+    } else if resp.hovered() {
+        ACCENT_HOVER
+    } else {
+        ACCENT
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(RADIUS), fill);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, fg);
+    resp
+}
+
+fn ghost_button(ui: &mut egui::Ui, label: &str, height: f32) -> egui::Response {
+    let galley = galley(ui, text(label, 11.0, TEXT));
+    let size = egui::vec2(galley.size().x + 18.0, height);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let (fill, border) = if resp.is_pointer_button_down_on() {
+        (SURFACE_ACTIVE, BORDER_STRONG)
+    } else if resp.hovered() {
+        (SURFACE_HOVER, BORDER_STRONG)
+    } else {
+        (SURFACE, BORDER)
+    };
+    let radius = CornerRadius::same(RADIUS);
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, TEXT);
+    resp
+}
+
+/// Поле с текущим сочетанием клавиш; по клику начинает запись нового.
+fn hotkey_field(
+    ui: &mut egui::Ui,
+    label: &str,
+    recording: bool,
+    enabled: bool,
+    width: f32,
+) -> egui::Response {
+    let color = if !enabled {
+        MUTED
+    } else if recording {
+        ACCENT
+    } else {
+        TEXT
+    };
+    let galley = galley(ui, text(label, 10.5, color));
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 24.0), sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let radius = CornerRadius::same(RADIUS);
+    let fill = if recording {
+        SURFACE_ACTIVE
+    } else if enabled && resp.hovered() {
+        SURFACE_HOVER
+    } else {
+        SURFACE
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    let border = if recording {
+        ACCENT
+    } else if enabled && resp.hovered() {
+        BORDER_STRONG
+    } else {
+        BORDER
+    };
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    // Длинное сочетание обрезаем по полю, чтобы не вылезло за рамку.
+    let pos = egui::pos2(rect.left() + 7.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter()
+        .with_clip_rect(rect.shrink2(egui::vec2(5.0, 0.0)))
+        .galley(pos, galley, color);
+    resp
+}
+
+/// Маленький крестик рядом с полем: убрать сочетание или отменить запись.
+fn icon_button_x(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    if enabled && resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS), SURFACE_HOVER);
+    }
+    let color = if !enabled {
+        DIM
+    } else if resp.hovered() {
+        TEXT
+    } else {
+        MUTED
+    };
+    let c = rect.center();
+    let s = 3.2;
+    ui.painter().line_segment(
+        [egui::pos2(c.x - s, c.y - s), egui::pos2(c.x + s, c.y + s)],
+        Stroke::new(1.3, color),
+    );
+    ui.painter().line_segment(
+        [egui::pos2(c.x - s, c.y + s), egui::pos2(c.x + s, c.y - s)],
+        Stroke::new(1.3, color),
+    );
+    resp
+}
+
+fn chip(ui: &mut egui::Ui, label: &str, active: bool, width: f32) -> egui::Response {
+    let color = if active { TEXT } else { MUTED };
+    let rich = if active {
+        semi(label, 10.5, color)
+    } else {
+        text(label, 10.5, color)
+    };
+    let galley = galley(ui, rich);
+    let size = egui::vec2(width.max(galley.size().x + 8.0), 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let fill = if active {
+        Some(SURFACE_ACTIVE)
+    } else if resp.hovered() {
+        Some(SURFACE)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS), fill);
+    }
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, color);
+    resp
+}
+
+fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
+    let galley = galley(ui, text(label, 11.5, TEXT));
+    let size = egui::vec2(15.0 + 7.0 + galley.size().x, 20.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - 7.5),
+        egui::vec2(15.0, 15.0),
+    );
+    let radius = CornerRadius::same(3);
+    let painter = ui.painter();
+    if *checked {
+        let fill = if resp.is_pointer_button_down_on() {
+            ACCENT_ACTIVE
+        } else if resp.hovered() {
+            ACCENT_HOVER
+        } else {
+            ACCENT
         };
-        painter.rect_filled(seg, rounding, color);
-        x += width;
+        painter.rect_filled(box_rect, radius, fill);
+        let c = box_rect.center();
+        painter.add(egui::Shape::line(
+            vec![
+                egui::pos2(c.x - 3.5, c.y + 0.2),
+                egui::pos2(c.x - 1.0, c.y + 2.7),
+                egui::pos2(c.x + 3.7, c.y - 2.6),
+            ],
+            Stroke::new(1.6, ON_ACCENT),
+        ));
+    } else {
+        let fill = if resp.hovered() {
+            SURFACE_HOVER
+        } else {
+            SURFACE
+        };
+        painter.rect_filled(box_rect, radius, fill);
+        painter.rect_stroke(
+            box_rect,
+            radius,
+            Stroke::new(1.0, if resp.hovered() { MUTED } else { BORDER_STRONG }),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let text_pos = egui::pos2(
+        box_rect.right() + 7.0,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    painter.galley(text_pos, galley, TEXT);
+
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    resp
+}
+
+/// Строка-ссылка: название слева, действие справа; по клику — действие.
+fn action_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    value: &str,
+    value_color: Color32,
+    hover_value: Color32,
+    enabled: bool,
+) -> egui::Response {
+    let width = ui.available_width();
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 30.0), sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    if enabled && resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS), SURFACE);
+    }
+    let title_color = if enabled { TEXT } else { MUTED };
+    let value_color = if enabled && resp.hovered() {
+        hover_value
+    } else {
+        value_color
+    };
+    let title_galley = galley(ui, text(title, 11.5, title_color));
+    let value_galley = galley(ui, text(value, 10.5, value_color));
+    let cy = rect.center().y;
+    let pad = 7.0;
+    ui.painter().galley(
+        egui::pos2(rect.left() + pad, cy - title_galley.size().y / 2.0),
+        title_galley,
+        title_color,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.right() - pad - value_galley.size().x,
+            cy - value_galley.size().y / 2.0,
+        ),
+        value_galley,
+        value_color,
+    );
+    resp
+}
+
+/// Ячейка фиксированного размера с выравниванием содержимого.
+fn cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    align: Align,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let layout = match align {
+        Align::RIGHT => Layout::right_to_left(Align::Center),
+        _ => Layout::left_to_right(Align::Center),
+    };
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    add_contents(&mut child);
+}
+
+fn hline(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, color);
+}
+
+fn section_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(semi(title, 11.5, TEXT));
+}
+
+// ── Графика данных ──────────────────────────────────────────────────────
+
+/// Блок как в системном мониторе: заголовок-плашка и три строки
+/// «Используется / Доступно / Всего доступно» с вертикальным разделителем.
+fn usage_block(ui: &mut egui::Ui, title: &str, total: u64, used: u64, percent: f32) {
+    let width = ui.available_width();
+    let (head, _) =
+        ui.allocate_exact_size(egui::vec2(width, BLOCK_HEADER_HEIGHT), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(head, CornerRadius::same(3), SURFACE);
+    let title_galley = galley(ui, semi(title, 11.0, TEXT));
+    ui.painter().galley(
+        egui::pos2(
+            head.left() + 9.0,
+            head.center().y - title_galley.size().y / 2.0,
+        ),
+        title_galley,
+        TEXT,
+    );
+
+    let rows_top = ui.cursor().top();
+    let rows = [
+        ("Используется", fmt_percent(percent)),
+        ("Доступно", fmt_bytes(total.saturating_sub(used))),
+        ("Всего доступно", fmt_bytes(total)),
+    ];
+    for (label, value) in rows {
+        let (row, _) =
+            ui.allocate_exact_size(egui::vec2(width, BLOCK_ROW_HEIGHT), egui::Sense::hover());
+        let cy = row.center().y;
+        let label_galley = galley(ui, text(label, 11.0, MUTED));
+        ui.painter().galley(
+            egui::pos2(
+                row.center().x - COLUMN_GAP - label_galley.size().x,
+                cy - label_galley.size().y / 2.0,
+            ),
+            label_galley,
+            MUTED,
+        );
+        let value_galley = galley(ui, text(value, 11.0, TEXT));
+        ui.painter().galley(
+            egui::pos2(
+                row.center().x + COLUMN_GAP,
+                cy - value_galley.size().y / 2.0,
+            ),
+            value_galley,
+            TEXT,
+        );
+    }
+    let divider_x = ui.min_rect().left() + width / 2.0;
+    let rows_bottom = rows_top + BLOCK_ROW_HEIGHT * 3.0;
+    ui.painter().line_segment(
+        [
+            egui::pos2(divider_x, rows_top),
+            egui::pos2(divider_x, rows_bottom),
+        ],
+        Stroke::new(1.0, BORDER),
+    );
+}
+
+fn progress_bar(ui: &mut egui::Ui, downloaded: u64, total: Option<u64>, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 5.0), egui::Sense::hover());
+    let radius = CornerRadius::same(3);
+    ui.painter().rect_filled(rect, radius, TRACK);
+    let fraction = match total {
+        Some(total) if total > 0 => (downloaded as f64 / total as f64).clamp(0.0, 1.0) as f32,
+        _ => 0.0,
+    };
+    if fraction > 0.0 {
+        let mut fill = rect;
+        fill.set_width((rect.width() * fraction).clamp(6.0, rect.width()));
+        ui.painter().rect_filled(fill, radius, ACCENT);
     }
 }
 
-fn legend(ui: &mut egui::Ui, color: Color32, label: &str, value: u64) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 3.5, color);
-    ui.label(text(label, 12.5, MUTED));
-    ui.label(semi(fmt_bytes(value), 12.5, TEXT));
-    ui.add_space(12.0);
-}
-
-fn clean_message(report: &CleanReport) -> (String, Color32) {
-    let secs = report.duration_ms as f64 / 1000.0;
+fn clean_message(report: &CleanReport, auto: bool) -> (String, Color32) {
+    let secs = format!("{:.2}", report.duration_ms as f64 / 1000.0).replace('.', ",");
     if report.freed > 0 {
-        (
-            format!(
-                "Освобождено {} за {:.2} с · подчищено процессов: {}",
-                fmt_bytes(report.freed),
-                secs,
-                report.trimmed
-            ),
-            TEXT,
-        )
+        let body = format!(
+            "освобождено {} за {secs} с. подчищено процессов: {}.",
+            fmt_bytes(report.freed),
+            report.trimmed
+        );
+        let line = if auto {
+            format!("Автоочистка: {body}")
+        } else {
+            capitalize(&body)
+        };
+        (line, TEXT)
     } else if !report.admin {
         (
-            "Ничего не освободилось: запусти программу от имени администратора.".to_owned(),
-            WARN,
+            "Ошибка: нет прав администратора, память не очищена.".to_owned(),
+            TEXT,
         )
     } else if !report.purge_ok {
-        (
-            "Не удалось очистить standby-кэш: системе не хватило прав.".to_owned(),
-            WARN,
-        )
+        ("Ошибка: не удалось очистить standby-кэш.".to_owned(), TEXT)
     } else {
         (
             "Освободилось 0 МБ — память и так почти не забита.".to_owned(),
             MUTED,
         )
     }
+}
+
+fn capitalize(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Пора ли запускать автоочистку: занято больше порога (в процентах).
+fn should_auto_clean(stats: &MemoryStats, threshold_percent: u8) -> bool {
+    stats.total > 0 && stats.used_percent() > threshold_percent as f32
 }
 
 fn text(value: impl Into<String>, size: f32, color: Color32) -> RichText {
@@ -533,17 +2117,71 @@ fn bold(value: impl Into<String>, size: f32, color: Color32) -> RichText {
     text(value, size, color).variation("wght", 720.0)
 }
 
-/// Байты → «8,2 ГБ» / «512 МБ» (с неразрывным пробелом).
+/// Доля в процентах с одним знаком: «37,3%».
+fn fmt_percent(value: f32) -> String {
+    format!("{value:.1}%").replace('.', ",")
+}
+
+/// Байты → «6,35 ГБ» / «512 МБ» (с неразрывным пробелом).
 pub fn fmt_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let b = bytes as f64;
     if b >= KIB * KIB * KIB {
-        format!("{:.1}\u{00A0}ГБ", b / (KIB * KIB * KIB)).replace('.', ",")
+        format!("{:.2}\u{00A0}ГБ", b / (KIB * KIB * KIB)).replace('.', ",")
     } else if b >= KIB * KIB {
         format!("{:.0}\u{00A0}МБ", b / (KIB * KIB))
     } else if b >= KIB {
         format!("{:.0}\u{00A0}КБ", b / KIB)
     } else {
         format!("{:.0}\u{00A0}Б", b)
+    }
+}
+
+/// Мегабайты с двумя знаками — для прогресса загрузки обновления.
+fn fmt_mb(bytes: u64) -> String {
+    format!("{:.2}", bytes as f64 / (1024.0 * 1024.0)).replace('.', ",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats_with_used_percent(percent: f64) -> MemoryStats {
+        let total = 10_000u64;
+        let used = (total as f64 * percent / 100.0) as u64;
+        MemoryStats {
+            total,
+            used,
+            available: total - used,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn auto_clean_triggers_only_when_used_is_above_threshold() {
+        assert!(!should_auto_clean(&stats_with_used_percent(89.9), 90));
+        assert!(!should_auto_clean(&stats_with_used_percent(90.0), 90));
+        assert!(should_auto_clean(&stats_with_used_percent(90.1), 90));
+        assert!(should_auto_clean(&stats_with_used_percent(97.0), 50));
+        assert!(!should_auto_clean(&MemoryStats::default(), 50));
+    }
+
+    #[test]
+    fn percent_is_formatted_with_comma() {
+        assert_eq!(fmt_percent(37.32), "37,3%");
+        assert_eq!(fmt_percent(0.0), "0,0%");
+        assert_eq!(fmt_percent(100.0), "100,0%");
+    }
+
+    #[test]
+    fn bytes_are_formatted_with_comma_and_nbsp() {
+        assert_eq!(fmt_bytes(0), "0\u{00A0}Б");
+        assert_eq!(fmt_bytes(512 * 1024), "512\u{00A0}КБ");
+        assert_eq!(fmt_bytes(1536 * 1024 * 1024), "1,50\u{00A0}ГБ");
+        assert_eq!(
+            fmt_bytes((6.35 * 1024.0 * 1024.0 * 1024.0) as u64),
+            "6,35\u{00A0}ГБ"
+        );
+        assert_eq!(fmt_bytes(2 * 1024 * 1024 * 1024), "2,00\u{00A0}ГБ");
     }
 }

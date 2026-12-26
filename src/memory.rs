@@ -1,8 +1,9 @@
-//! Сбор статистики физической памяти через WinAPI.
+//! Сбор статистики памяти через WinAPI: физическая память, файл подкачки
+//! и системный кэш.
 //!
-//! `GlobalMemoryStatusEx` даёт общие цифры (всего/доступно), `GetPerformanceInfo` —
-//! commit, кэш и размер страницы, а `NtQuerySystemInformation(SystemMemoryListInformation)`
-//! — разбивку по спискам страниц (zero/free/modified/standby), как в RAMMap.
+//! `GlobalMemoryStatusEx` даёт общие цифры по ОЗУ, `GetPerformanceInfo` — размер
+//! страницы, `NtQuerySystemInformation(SystemPagefileInformation)` — файлы
+//! подкачки, а `SystemFileCacheInformation` — размер рабочего набора кэша.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -10,7 +11,10 @@ use std::mem::size_of;
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
+const SYSTEM_PAGEFILE_INFORMATION: i32 = 18;
+const SYSTEM_FILECACHE_INFORMATION: i32 = 21;
 const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -44,48 +48,43 @@ pub fn memory_list_command(command: i32) -> i32 {
     }
 }
 
-/// Снимок состояния оперативной памяти. Все размеры — в байтах.
+/// Снимок состояния памяти. Все размеры — в байтах.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryStats {
-    /// Всего физической памяти.
+    /// Физическая память: всего / доступно приложениям / занято.
     pub total: u64,
-    /// Доступно приложениям (свободная + standby), как в Диспетчере задач.
     pub available: u64,
-    /// Занято приложениями (total - available).
     pub used: u64,
-    /// Активная память (рабочие наборы процессов + ядро).
-    pub active: u64,
-    /// Standby-кэш: данные приложений, которые можно вытеснить без потерь.
-    pub standby: u64,
-    /// Изменённые страницы, ждут записи в файл подкачки.
-    pub modified: u64,
-    /// Полностью свободные страницы (zero + free).
-    pub free: u64,
-    /// Выделено памяти (commit) и её предел (ОЗУ + файл подкачки).
-    pub commit_used: u64,
-    pub commit_limit: u64,
-    /// Кэш файловой системы и память ядра.
-    pub system_cache: u64,
-    pub kernel_paged: u64,
-    pub kernel_nonpaged: u64,
-    /// Удалось ли получить разбивку по спискам страниц.
-    pub breakdown_ok: bool,
-    pub page_size: u64,
+    /// Файл подкачки: выделено системой / используется.
+    pub pagefile_total: u64,
+    pub pagefile_used: u64,
+    /// Пиковый размер кэша / текущий размер (оба поля — в байтах).
+    pub cache_total: u64,
+    pub cache_used: u64,
 }
 
 impl MemoryStats {
-    /// Процент занятой памяти (0–100).
+    /// Процент занятой физической памяти (0–100).
     pub fn used_percent(&self) -> f32 {
-        if self.total == 0 {
-            0.0
-        } else {
-            (self.used as f64 / self.total as f64 * 100.0) as f32
-        }
+        percent(self.used, self.total)
     }
 
-    /// Сколько памяти реально можно освободить: standby-кэш + изменённые страницы.
-    pub fn reclaimable(&self) -> u64 {
-        self.standby + self.modified
+    /// Процент занятого файла подкачки (0–100).
+    pub fn pagefile_percent(&self) -> f32 {
+        percent(self.pagefile_used, self.pagefile_total)
+    }
+
+    /// Процент занятого системного кэша (0–100).
+    pub fn cache_percent(&self) -> f32 {
+        percent(self.cache_used, self.cache_total)
+    }
+}
+
+fn percent(used: u64, total: u64) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        (used as f64 / total as f64 * 100.0) as f32
     }
 }
 
@@ -94,7 +93,7 @@ impl MemoryStats {
 pub fn collect() -> MemoryStats {
     let mut stats = MemoryStats::default();
 
-    // 1. Всего / доступно.
+    // 1. Физическая память: всего / доступно.
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -105,19 +104,13 @@ pub fn collect() -> MemoryStats {
         stats.available = mem.ullAvailPhys;
     }
 
-    // 2. Commit, кэш, ядро, размер страницы.
+    // 2. Размер страницы (и запасной вариант по ОЗУ).
     let mut perf = PERFORMANCE_INFORMATION {
         cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
         ..Default::default()
     };
     let perf_ok = unsafe { GetPerformanceInfo(&mut perf, perf.cb) }.is_ok();
     let page_size: u64 = if perf_ok && perf.PageSize > 0 {
-        stats.page_size = perf.PageSize as u64;
-        stats.commit_used = perf.CommitTotal as u64 * perf.PageSize as u64;
-        stats.commit_limit = perf.CommitLimit as u64 * perf.PageSize as u64;
-        stats.system_cache = perf.SystemCache as u64 * perf.PageSize as u64;
-        stats.kernel_paged = perf.KernelPaged as u64 * perf.PageSize as u64;
-        stats.kernel_nonpaged = perf.KernelNonpaged as u64 * perf.PageSize as u64;
         if !mem_ok {
             stats.total = perf.PhysicalTotal as u64 * perf.PageSize as u64;
             stats.available = perf.PhysicalAvailable as u64 * perf.PageSize as u64;
@@ -126,74 +119,99 @@ pub fn collect() -> MemoryStats {
     } else {
         4096
     };
+    stats.used = stats.total.saturating_sub(stats.available);
 
-    // 3. Разбивка по спискам страниц.
-    // Буфер с запасом: структура менялась между сборками Windows
-    // (15 полей в старых, 22 в новых), реальный размер приходит в return_length.
-    let mut buf = [0usize; 64];
-    let mut ret_len: u32 = 0;
-    let status = unsafe {
-        NtQuerySystemInformation(
-            SYSTEM_MEMORY_LIST_INFORMATION,
-            buf.as_mut_ptr() as *mut c_void,
-            size_of::<[usize; 64]>() as u32,
-            &mut ret_len,
-        )
-    };
-
-    if status >= 0 {
-        let fields = if ret_len > 0 {
-            (ret_len as usize / size_of::<usize>()).min(buf.len())
-        } else {
-            15
+    // 3. Файл подкачки: список файлов, размеры в страницах.
+    let mut buf: Vec<u8> = vec![0; 1024];
+    let mut attempts = 6;
+    let mut pagefile_status = STATUS_INFO_LENGTH_MISMATCH;
+    while attempts > 0 {
+        let mut ret_len: u32 = 0;
+        pagefile_status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PAGEFILE_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut ret_len,
+            )
         };
-
-        if fields >= 13 {
-            let zero = buf[0] as u64;
-            let free_list = buf[1] as u64;
-            let modified = buf[2] as u64;
-            let modified_no_write = buf[3] as u64;
-            let standby_prio: u64 = buf[5..13].iter().map(|&v| v as u64).sum();
-            // В новых сборках вместо одного RepurposedPagesCount массив из 8 значений.
-            let repurposed: u64 = if fields >= 22 {
-                buf[13..21].iter().map(|&v| v as u64).sum()
-            } else if fields >= 15 {
-                buf[13] as u64
-            } else {
-                0
-            };
-
-            let free = (zero + free_list) * page_size;
-            let modified_total = (modified + modified_no_write) * page_size;
-            let standby_prio_bytes = standby_prio * page_size;
-            let _ = repurposed;
-
-            // Доступно = свободно + standby (+ repurposed). Считаем standby как
-            // остаток доступного, чтобы разбивка сходилась с Диспетчером задач.
-            let standby = stats.available.saturating_sub(free);
-            let active = stats
-                .total
-                .saturating_sub(stats.available)
-                .saturating_sub(modified_total);
-
-            stats.breakdown_ok = true;
-            stats.free = free;
-            stats.modified = modified_total;
-            stats.standby = if standby > 0 {
-                standby
-            } else {
-                standby_prio_bytes
-            };
-            stats.active = active;
+        if pagefile_status != STATUS_INFO_LENGTH_MISMATCH {
+            break;
+        }
+        buf.resize(buf.len() * 2, 0);
+        attempts -= 1;
+    }
+    if pagefile_status >= 0 {
+        let mut offset = 0usize;
+        loop {
+            if offset + 16 > buf.len() {
+                break;
+            }
+            let next = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+            let total_pages = u32::from_le_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
+            let used_pages = u32::from_le_bytes(buf[offset + 8..offset + 12].try_into().unwrap());
+            stats.pagefile_total += total_pages as u64 * page_size;
+            stats.pagefile_used += used_pages.min(total_pages) as u64 * page_size;
+            if next == 0 || offset + next > buf.len() {
+                break;
+            }
+            offset += next;
         }
     }
 
-    stats.used = stats.total.saturating_sub(stats.available);
-
-    // Если разбивку получить не удалось — не показываем пустоту.
-    if !stats.breakdown_ok {
-        stats.active = stats.used;
+    // 4. Системный кэш: CurrentSize / PeakSize — уже в байтах (выровнены по странице).
+    //    Умножать на размер страницы не нужно: иначе получаются сотни гигабайт.
+    let mut cache_buf = [0u8; 128];
+    let mut cache_ret: u32 = 0;
+    let cache_status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_FILECACHE_INFORMATION,
+            cache_buf.as_mut_ptr() as *mut c_void,
+            cache_buf.len() as u32,
+            &mut cache_ret,
+        )
+    };
+    if cache_status >= 0 {
+        let current = usize::from_le_bytes(cache_buf[0..8].try_into().unwrap()) as u64;
+        let peak = usize::from_le_bytes(cache_buf[8..16].try_into().unwrap()) as u64;
+        stats.cache_used = current;
+        stats.cache_total = peak.max(current);
     }
 
     stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_handles_zero_total() {
+        assert_eq!(percent(10, 0), 0.0);
+        assert_eq!(percent(0, 0), 0.0);
+    }
+
+    #[test]
+    fn percent_matches_ratio() {
+        assert!((percent(50, 200) - 25.0).abs() < 0.001);
+        assert!((percent(1, 3) - 33.333).abs() < 0.01);
+        assert_eq!(percent(200, 200), 100.0);
+    }
+
+    #[test]
+    fn stats_percents_use_their_own_totals() {
+        let stats = MemoryStats {
+            total: 100,
+            available: 40,
+            used: 60,
+            pagefile_total: 200,
+            pagefile_used: 50,
+            cache_total: 80,
+            cache_used: 64,
+            ..Default::default()
+        };
+        assert!((stats.used_percent() - 60.0).abs() < 0.001);
+        assert!((stats.pagefile_percent() - 25.0).abs() < 0.001);
+        assert!((stats.cache_percent() - 80.0).abs() < 0.001);
+    }
 }
