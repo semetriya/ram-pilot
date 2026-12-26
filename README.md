@@ -69,10 +69,15 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1
 
 Готовый `ram-pilot.exe` появится в `target\release\`, а установщик — в `dist\ram-pilot-setup-<версия>.exe`.
 
+## Авторы
+
+- **semetriya** — идея, дизайн, тестирование и развитие проекта
+- **DeepSeek** — ИИ-соавтор: код, интерфейс, документация
+
 ## Лицензия
 
 [MIT](LICENSE) — пользуйся, изучай, меняй, распространяй.
 
 ---
 
-Сделано с ❤️ и ИИ. Следить за проектом: [Telegram](#) • [TikTok](#)
+Сделано с ❤️ semetriya и DeepSeek. Следить за проектом: [Telegram](#) • [TikTok](#)
