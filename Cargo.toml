@@ -1,0 +1,31 @@
+[package]
+name = "ram-pilot"
+version = "0.1.0"
+edition = "2024"
+description = "Умный клинер оперативной памяти для Windows"
+license = "MIT"
+repository = "https://github.com/semetriya/ram-pilot"
+build = "build.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "links"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tray-icon = "0.29"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

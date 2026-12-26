@@ -1,0 +1,42 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod cleaner;
+mod memory;
+mod processes;
+mod tray;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("RAM Pilot")
+        .with_inner_size([920.0, 780.0])
+        .with_min_inner_size([760.0, 600.0]);
+    if let Some(icon) = load_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "RAM Pilot",
+        options,
+        Box::new(|cc| Ok(Box::new(app::RamPilotApp::new(cc)))),
+    )
+}
+
+fn load_icon() -> Option<egui::IconData> {
+    let image = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .ok()?
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    Some(egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    })
+}
