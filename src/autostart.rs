@@ -40,12 +40,10 @@ fn open_run_key(access: REG_SAM_FLAGS) -> Option<HKEY> {
     (res == ERROR_SUCCESS).then_some(key)
 }
 
-/// Включён ли автозапуск (есть ли наша запись в реестре).
-pub fn is_enabled() -> bool {
+fn is_enabled_value(name: &[u16]) -> bool {
     let Some(key) = open_run_key(KEY_QUERY_VALUE) else {
         return false;
     };
-    let name = wide(VALUE_NAME);
     let mut size: u32 = 0;
     let res = unsafe {
         RegQueryValueExW(
@@ -63,8 +61,12 @@ pub fn is_enabled() -> bool {
     res == ERROR_SUCCESS && size > 2
 }
 
-/// Включить или выключить автозапуск. `true`, если получилось.
-pub fn set(enabled: bool) -> bool {
+/// Включён ли автозапуск (есть ли наша запись в реестре).
+pub fn is_enabled() -> bool {
+    is_enabled_value(&wide(VALUE_NAME))
+}
+
+fn set_value(name: &[u16], enabled: bool) -> bool {
     if enabled {
         let Ok(exe) = std::env::current_exe() else {
             return false;
@@ -73,7 +75,6 @@ pub fn set(enabled: bool) -> bool {
         let Some(key) = open_run_key(KEY_SET_VALUE) else {
             return false;
         };
-        let name = wide(VALUE_NAME);
         let data = wide(&command);
         let bytes = unsafe {
             std::slice::from_raw_parts(
@@ -89,15 +90,19 @@ pub fn set(enabled: bool) -> bool {
     } else {
         let Some(key) = open_run_key(KEY_SET_VALUE) else {
             // Нет доступа к ключу — считаем, что выключить не вышло, только если запись есть.
-            return !is_enabled();
+            return !is_enabled_value(name);
         };
-        let name = wide(VALUE_NAME);
         let res = unsafe { RegDeleteValueW(key, PCWSTR(name.as_ptr())) };
         unsafe {
             let _ = RegCloseKey(key);
         }
         res == ERROR_SUCCESS || res == ERROR_FILE_NOT_FOUND
     }
+}
+
+/// Включить или выключить автозапуск. `true`, если получилось.
+pub fn set(enabled: bool) -> bool {
+    set_value(&wide(VALUE_NAME), enabled)
 }
 
 /// Запущена ли программа автозапуском (тогда стартуем сразу в трее).
@@ -109,17 +114,16 @@ pub fn started_hidden() -> bool {
 mod tests {
     use super::*;
 
-    /// Пишет и удаляет настоящую запись в HKCU\...\Run — после теста её не остаётся.
+    /// Пишет и удаляет тестовую запись в HKCU\...\Run — настоящую запись
+    /// «RAM Pilot» тест не трогает, чтобы не сбить автозапуск пользователя.
     #[test]
     fn enable_and_disable_roundtrip() {
-        let before = is_enabled();
-        assert!(set(true), "не удалось включить автозапуск");
-        assert!(is_enabled());
-        assert!(set(false), "не удалось выключить автозапуск");
-        assert!(!is_enabled());
-        // Если автозапуск был включён до теста — вернём как было.
-        if before {
-            assert!(set(true));
-        }
+        const TEST_VALUE: &str = "RAM Pilot (unit test)";
+        let name = wide(TEST_VALUE);
+        let _ = set_value(&name, false);
+        assert!(set_value(&name, true), "не удалось включить автозапуск");
+        assert!(is_enabled_value(&name));
+        assert!(set_value(&name, false), "не удалось выключить автозапуск");
+        assert!(!is_enabled_value(&name));
     }
 }
