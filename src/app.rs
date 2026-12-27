@@ -19,18 +19,18 @@ use crate::tray::{Tray, TrayAction};
 use crate::update::{self, UpdateEvent};
 
 // ── Палитра: нейтральные серые + один настраиваемый акцент ─────────────
-const BG: Color32 = Color32::from_rgb(21, 22, 24);
-const SURFACE: Color32 = Color32::from_rgb(32, 34, 38);
-const SURFACE_HOVER: Color32 = Color32::from_rgb(41, 44, 49);
-const SURFACE_ACTIVE: Color32 = Color32::from_rgb(49, 52, 58);
-const BORDER: Color32 = Color32::from_rgb(49, 52, 57);
-const BORDER_STRONG: Color32 = Color32::from_rgb(75, 79, 88);
-const TRACK: Color32 = Color32::from_rgb(50, 53, 58);
-const TEXT: Color32 = Color32::from_rgb(230, 233, 237);
-const MUTED: Color32 = Color32::from_rgb(154, 160, 168);
-const DIM: Color32 = Color32::from_rgb(110, 116, 125);
+const BG: Color32 = Color32::from_rgb(51, 55, 60);
+const SURFACE: Color32 = Color32::from_rgb(66, 70, 76);
+const SURFACE_HOVER: Color32 = Color32::from_rgb(77, 82, 89);
+const SURFACE_ACTIVE: Color32 = Color32::from_rgb(88, 94, 102);
+const BORDER: Color32 = Color32::from_rgb(80, 86, 93);
+const BORDER_STRONG: Color32 = Color32::from_rgb(112, 119, 128);
+const TRACK: Color32 = Color32::from_rgb(80, 86, 93);
+const TEXT: Color32 = Color32::from_rgb(236, 239, 243);
+const MUTED: Color32 = Color32::from_rgb(180, 186, 195);
+const DIM: Color32 = Color32::from_rgb(137, 144, 154);
 /// Фон окна с включённой прозрачностью.
-const BG_TRANSPARENT: Color32 = Color32::from_rgba_premultiplied(18, 19, 20, 214);
+const BG_TRANSPARENT: Color32 = Color32::from_rgba_premultiplied(43, 46, 50, 214);
 
 const RADIUS: u8 = 4;
 /// Сторона квадратика готового цвета в настройках.
@@ -1851,7 +1851,7 @@ fn apply_visuals(ctx: &egui::Context) {
     visuals.menu_corner_radius = CornerRadius::same(4);
     visuals.extreme_bg_color = SURFACE;
     visuals.text_edit_bg_color = Some(SURFACE);
-    visuals.faint_bg_color = Color32::from_rgb(37, 39, 44);
+    visuals.faint_bg_color = Color32::from_rgb(58, 62, 68);
     visuals.override_text_color = Some(TEXT);
     visuals.selection.bg_fill = theme::accent_selected();
     visuals.selection.stroke = Stroke::new(1.0, TEXT);
