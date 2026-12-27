@@ -2,6 +2,7 @@
 name = "ram-pilot"
 version = "0.3.3"
 edition = "2024"
+rust-version = "1.95"
 authors = ["semetriya", "DeepSeek"]
 description = "Умный клинер оперативной памяти для Windows"
 license = "MIT"
