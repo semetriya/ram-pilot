@@ -157,6 +157,8 @@ pub struct RamPilotApp {
     autostart_enabled: bool,
     autostart_error: bool,
     applied_on_top: bool,
+    /// Окно не спрятано в трей (свёрнутость проверяем отдельно по viewport).
+    shown: bool,
     confirm_clean_open: bool,
     process_error: Option<(String, String)>,
     hotkeys: Option<HotkeyManager>,
@@ -182,7 +184,8 @@ impl RamPilotApp {
         i18n::set(settings.language);
         setup_style(ctx);
         // Автозапуск (--autostart) или «Запускать свёрнутой» — окно сразу живёт в трее.
-        if autostart::started_hidden() || settings.start_minimized {
+        let hidden = autostart::started_hidden() || settings.start_minimized;
+        if hidden {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
@@ -235,6 +238,7 @@ impl RamPilotApp {
             autostart_enabled: autostart::is_enabled(),
             autostart_error: false,
             applied_on_top,
+            shown: !hidden,
             confirm_clean_open: false,
             process_error: None,
             hotkeys,
@@ -272,14 +276,6 @@ impl RamPilotApp {
     fn refresh_processes(&mut self) {
         self.processes = processes::all_sorted();
         self.last_processes_at = Some(Instant::now());
-    }
-
-    fn filtered_processes(&self) -> Vec<&ProcessInfo> {
-        let query = self.process_query.trim().to_lowercase();
-        self.processes
-            .iter()
-            .filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query))
-            .collect()
     }
 
     fn save_settings(&mut self) {
@@ -323,7 +319,8 @@ impl RamPilotApp {
         ctx.request_repaint();
     }
 
-    fn reveal_window(&self, ctx: &egui::Context) {
+    fn reveal_window(&mut self, ctx: &egui::Context) {
+        self.shown = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -385,6 +382,7 @@ impl RamPilotApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.shown = false;
             self.page = Page::Memory;
             self.reset_process_view();
         }
@@ -858,8 +856,21 @@ impl RamPilotApp {
         self.ui_search(ui, width, search_id);
         ui.add_space(7.0);
 
-        let visible = self.filtered_processes();
+        let raw_query = self.process_query.trim();
+        let query = if raw_query.is_empty() {
+            String::new()
+        } else {
+            raw_query.to_lowercase()
+        };
         let total = self.processes.len();
+        let visible_count = if query.is_empty() {
+            total
+        } else {
+            self.processes
+                .iter()
+                .filter(|process| process_matches(process, &query))
+                .count()
+        };
 
         // Таблица: колонки не заезжают под полосу прокрутки.
         let table_w = (ui.available_width() - 9.0).max(200.0);
@@ -905,7 +916,7 @@ impl RamPilotApp {
                 ))
                 .wrap(),
             );
-        } else if visible.is_empty() {
+        } else if visible_count == 0 {
             // Пустое состояние: поиск ничего не нашёл.
             ui.add_space(14.0);
             ui.label(semi(tr("Ничего не найдено", "Nothing found"), 11.5, TEXT));
@@ -913,12 +924,11 @@ impl RamPilotApp {
             ui.add(
                 egui::Label::new(text(
                     match i18n::current() {
-                        Language::Ru => format!(
-                            "По названию «{}» среди процессов ничего нет.",
-                            self.process_query.trim()
-                        ),
+                        Language::Ru => {
+                            format!("По названию «{raw_query}» среди процессов ничего нет.")
+                        }
                         Language::En => {
-                            format!("No processes match “{}”.", self.process_query.trim())
+                            format!("No processes match “{raw_query}”.")
                         }
                     },
                     10.5,
@@ -931,13 +941,20 @@ impl RamPilotApp {
                 self.process_query.clear();
             }
         } else {
+            let language = self.settings.language;
             egui::ScrollArea::vertical()
                 .id_salt("processes_scroll")
                 .auto_shrink([false, false])
                 .max_height(list_h)
-                .show(ui, |ui| {
+                .show_rows(ui, ROW_HEIGHT, visible_count, |ui, range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for process in &visible {
+                    let rows = self
+                        .processes
+                        .iter()
+                        .filter(|process| process_matches(process, &query))
+                        .skip(range.start)
+                        .take(range.len());
+                    for process in rows {
                         let (rect, resp) = ui.allocate_exact_size(
                             egui::vec2(table_w, ROW_HEIGHT),
                             egui::Sense::click(),
@@ -963,11 +980,7 @@ impl RamPilotApp {
                             ui.add(egui::Label::new(text(&process.name, 11.5, TEXT)).truncate());
                         });
                         cell(&mut row, mem_w, ROW_HEIGHT, Align::RIGHT, |ui| {
-                            ui.label(semi(
-                                fmt_bytes(self.settings.language, process.working_set),
-                                11.0,
-                                TEXT,
-                            ));
+                            ui.label(semi(fmt_bytes(language, process.working_set), 11.0, TEXT));
                         });
                     }
                 });
@@ -1058,10 +1071,8 @@ impl RamPilotApp {
     fn ui_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.spacing_mut().item_spacing.y = 0.0;
         let gap = 4.0;
-        let natural: Vec<f32> = SettingsPage::ALL
-            .iter()
-            .map(|section| galley(ui, semi(section.title(), 10.5, TEXT)).size().x + 10.0)
-            .collect();
+        let natural = SettingsPage::ALL
+            .map(|section| galley(ui, semi(section.title(), 10.5, TEXT)).size().x + 10.0);
         let total: f32 = natural.iter().sum::<f32>() + gap * 3.0;
         let available = ui.available_width();
         let scale = if total > available {
@@ -1753,7 +1764,13 @@ impl eframe::App for RamPilotApp {
         self.maybe_auto_clean(ctx, now);
         self.sync_tray();
 
-        if self.page == Page::Processes
+        // Плавно обновляем цифры и список процессов только когда окно реально
+        // видно; в трее, свёрнутом или перекрытом виде просыпаемся реже — к
+        // следующему сбору статистики.
+        let on_screen = self.shown && ctx.input(|i| i.viewport().visible().unwrap_or(true));
+
+        if on_screen
+            && self.page == Page::Processes
             && self
                 .last_processes_at
                 .is_none_or(|t| now.duration_since(t) >= REFRESH_PROCESSES)
@@ -1761,8 +1778,14 @@ impl eframe::App for RamPilotApp {
             self.refresh_processes();
         }
 
-        // Плавное обновление цифр, даже если мышь не двигается.
-        ctx.request_repaint_after(Duration::from_millis(200));
+        let next_tick = if on_screen {
+            Duration::from_millis(200)
+        } else {
+            REFRESH_STATS
+                .saturating_sub(now.duration_since(self.last_stats_at))
+                .max(Duration::from_millis(50))
+        };
+        ctx.request_repaint_after(next_tick);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1889,6 +1912,11 @@ fn load_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(ctx.load_texture("ram-pilot-icon", color_image, egui::TextureOptions::LINEAR))
 }
 
+/// Подходит ли процесс под поисковый запрос (уже в нижнем регистре).
+fn process_matches(process: &ProcessInfo, query_lower: &str) -> bool {
+    query_lower.is_empty() || process.name_lower.contains(query_lower)
+}
+
 // ── Виджеты ─────────────────────────────────────────────────────────────
 
 fn galley(ui: &egui::Ui, rich: RichText) -> std::sync::Arc<egui::Galley> {
@@ -1911,10 +1939,7 @@ fn modal_frame() -> egui::Frame {
 /// Ширины вкладок: по тексту с отступами; если места больше — делим поровну,
 /// если меньше — пропорционально сжимаем, чтобы все четыре влезли.
 fn tab_widths(ui: &egui::Ui, available: f32, gap: f32) -> [f32; 4] {
-    let natural: Vec<f32> = Page::ALL
-        .iter()
-        .map(|page| galley(ui, semi(page.title(), 11.0, TEXT)).size().x + 10.0)
-        .collect();
+    let natural = Page::ALL.map(|page| galley(ui, semi(page.title(), 11.0, TEXT)).size().x + 10.0);
     let gaps = gap * (natural.len() as f32 - 1.0);
     let total: f32 = natural.iter().sum::<f32>() + gaps;
     let mut widths = [0.0f32; 4];
@@ -2501,18 +2526,43 @@ fn progress_bar(ui: &mut egui::Ui, downloaded: u64, total: Option<u64>, width: f
     }
 }
 
-/// Десятичный разделитель по языку: в русском — запятая, в английском — точка.
-fn decimal(language: Language, value: &str) -> String {
-    match language {
-        Language::Ru => value.replace('.', ","),
-        Language::En => value.to_owned(),
+/// Записать форматированные аргументы в строку, заменив десятичную точку
+/// на запятую для русского языка. Числа форматируются без групп разрядов,
+/// поэтому других точек в выводе нет.
+fn push_localized(out: &mut String, language: Language, args: std::fmt::Arguments<'_>) {
+    use std::fmt::Write as _;
+
+    struct Localized<'a> {
+        out: &'a mut String,
+        decimal: char,
     }
+
+    impl std::fmt::Write for Localized<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            if self.decimal == '.' {
+                self.out.push_str(s);
+            } else {
+                for ch in s.chars() {
+                    self.out.push(if ch == '.' { self.decimal } else { ch });
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let decimal = match language {
+        Language::Ru => ',',
+        Language::En => '.',
+    };
+    let _ = Localized { out, decimal }.write_fmt(args);
 }
 
 fn clean_message(language: Language, report: &CleanReport, auto: bool) -> (String, Color32) {
-    let secs = decimal(
+    let mut secs = String::with_capacity(6);
+    push_localized(
+        &mut secs,
         language,
-        &format!("{:.2}", report.duration_ms as f64 / 1000.0),
+        format_args!("{:.2}", report.duration_ms as f64 / 1000.0),
     );
     if report.freed > 0 {
         let freed = fmt_bytes(language, report.freed);
@@ -2592,34 +2642,42 @@ fn bold(value: impl Into<String>, size: f32, color: Color32) -> RichText {
 
 /// Доля в процентах с одним знаком: «37,3%» / «37.3%».
 fn fmt_percent(language: Language, value: f32) -> String {
-    format!("{}%", decimal(language, &format!("{value:.1}")))
+    let mut out = String::with_capacity(8);
+    push_localized(&mut out, language, format_args!("{value:.1}%"));
+    out
 }
 
 /// Байты → «6,35 ГБ» / «512 МБ» / «6.35 GB» / «512 MB» (с неразрывным пробелом).
 pub fn fmt_bytes(language: Language, bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let b = bytes as f64;
-    let (number, unit) = if b >= KIB * KIB * KIB {
-        (
-            format!("{:.2}", b / (KIB * KIB * KIB)),
-            language.pick("ГБ", "GB"),
-        )
+    let (value, decimals, unit) = if b >= KIB * KIB * KIB {
+        (b / (KIB * KIB * KIB), 2, language.pick("ГБ", "GB"))
     } else if b >= KIB * KIB {
-        (format!("{:.0}", b / (KIB * KIB)), language.pick("МБ", "MB"))
+        (b / (KIB * KIB), 0, language.pick("МБ", "MB"))
     } else if b >= KIB {
-        (format!("{:.0}", b / KIB), language.pick("КБ", "KB"))
+        (b / KIB, 0, language.pick("КБ", "KB"))
     } else {
-        (format!("{:.0}", b), language.pick("Б", "B"))
+        (b, 0, language.pick("Б", "B"))
     };
-    format!("{}\u{00A0}{unit}", decimal(language, &number))
+    let mut out = String::with_capacity(16);
+    push_localized(
+        &mut out,
+        language,
+        format_args!("{value:.decimals$}\u{00A0}{unit}"),
+    );
+    out
 }
 
 /// Мегабайты с двумя знаками — для прогресса загрузки обновления.
 fn fmt_mb(language: Language, bytes: u64) -> String {
-    decimal(
+    let mut out = String::with_capacity(8);
+    push_localized(
+        &mut out,
         language,
-        &format!("{:.2}", bytes as f64 / (1024.0 * 1024.0)),
-    )
+        format_args!("{:.2}", bytes as f64 / (1024.0 * 1024.0)),
+    );
+    out
 }
 
 #[cfg(test)]
@@ -2635,6 +2693,21 @@ mod tests {
             available: total - used,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn process_search_matches_cached_lowercase_name() {
+        let process = ProcessInfo {
+            pid: 42,
+            name: "RAM Pilot.exe".to_owned(),
+            name_lower: "ram pilot.exe".to_owned(),
+            working_set: 0,
+            private_bytes: 0,
+        };
+        assert!(process_matches(&process, ""));
+        assert!(process_matches(&process, "ram"));
+        assert!(process_matches(&process, "pilot.exe"));
+        assert!(!process_matches(&process, "chrome"));
     }
 
     #[test]

@@ -19,21 +19,22 @@ use crate::i18n::tr;
 pub struct ProcessInfo {
     pub pid: u32,
     pub name: String,
+    /// Имя в нижнем регистре: для сортировки и поиска без повторных аллокаций.
+    pub name_lower: String,
     /// Рабочий набор — сколько физической памяти занимает процесс сейчас.
     pub working_set: u64,
     /// Частная память (private bytes) — сколько процесс запросил только для себя.
     pub private_bytes: u64,
 }
 
-/// Все процессы из снимка ToolHelp: (PID, имя exe).
-pub fn list_basic() -> Vec<(u32, String)> {
-    let mut result = Vec::new();
+/// Обойти снимок ToolHelp и для каждого процесса отдать PID и имя.
+fn for_each_basic(mut visit: impl FnMut(u32, String)) {
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return result;
+            return;
         };
         if snapshot.is_invalid() {
-            return result;
+            return;
         }
 
         let mut entry = PROCESSENTRY32W {
@@ -42,7 +43,7 @@ pub fn list_basic() -> Vec<(u32, String)> {
         };
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
-                result.push((entry.th32ProcessID, wide_to_string(&entry.szExeFile)));
+                visit(entry.th32ProcessID, wide_to_string(&entry.szExeFile));
                 if Process32NextW(snapshot, &mut entry).is_err() {
                     break;
                 }
@@ -50,30 +51,38 @@ pub fn list_basic() -> Vec<(u32, String)> {
         }
         let _ = CloseHandle(snapshot);
     }
+}
+
+/// Все процессы из снимка ToolHelp: (PID, имя exe).
+pub fn list_basic() -> Vec<(u32, String)> {
+    let mut result = Vec::with_capacity(256);
+    for_each_basic(|pid, name| result.push((pid, name)));
     result
 }
 
 /// Все процессы, отсортированные по занимаемой физической памяти (крупные сверху).
 /// Если память процесса прочитать не удалось, он остаётся в списке с нулём.
 pub fn all_sorted() -> Vec<ProcessInfo> {
-    let mut list: Vec<ProcessInfo> = list_basic()
-        .into_iter()
-        .filter(|(pid, _)| *pid != 0)
-        .map(|(pid, name)| {
-            let (working_set, private_bytes) = memory_of(pid).unwrap_or((0, 0));
-            ProcessInfo {
-                pid,
-                name,
-                working_set,
-                private_bytes,
-            }
-        })
-        .collect();
-    list.sort_by(|a, b| {
+    let mut list = Vec::with_capacity(256);
+    for_each_basic(|pid, name| {
+        if pid == 0 {
+            return;
+        }
+        let (working_set, private_bytes) = memory_of(pid).unwrap_or((0, 0));
+        let name_lower = name.to_lowercase();
+        list.push(ProcessInfo {
+            pid,
+            name,
+            name_lower,
+            working_set,
+            private_bytes,
+        });
+    });
+    list.sort_unstable_by(|a, b| {
         b.working_set
             .cmp(&a.working_set)
             .then_with(|| b.private_bytes.cmp(&a.private_bytes))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name_lower.cmp(&b.name_lower))
             .then(a.pid.cmp(&b.pid))
     });
     list

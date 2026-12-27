@@ -152,8 +152,10 @@ fn trim_working_sets() -> usize {
         if pid == 0 || pid == 4 || pid == own_pid {
             continue;
         }
-        let lower = name.to_ascii_lowercase();
-        if PROTECTED.contains(&lower.as_str()) {
+        if PROTECTED
+            .iter()
+            .any(|protected| name.eq_ignore_ascii_case(protected))
+        {
             continue;
         }
 
