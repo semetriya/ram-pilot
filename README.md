@@ -8,7 +8,7 @@
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#)
 
-<img src="assets/screenshot.png" alt="RAM Pilot" width="360">
+<img src="assets/screenshot.png?v=3" alt="RAM Pilot" width="360">
 
 ## Что уже умеет
 
