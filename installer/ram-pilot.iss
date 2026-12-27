@@ -3,7 +3,7 @@
 ; (requires Inno Setup 6: https://jrsoftware.org/isdl.php)
 
 #ifndef AppVersion
-  #define AppVersion "0.3.3"
+  #define AppVersion "0.3.4"
 #endif
 
 #define AppName "RAM Pilot"
