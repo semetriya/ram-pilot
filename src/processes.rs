@@ -10,7 +10,7 @@ use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ,
 };
 
 use crate::i18n::tr;
@@ -105,13 +105,14 @@ pub fn terminate(pid: u32) -> Result<(), String> {
         .to_owned());
     }
     unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|_| {
-            tr(
-                "нет доступа (процесс защищён системой)",
-                "access denied (process is protected by the system)",
-            )
-            .to_owned()
-        })?;
+        let handle =
+            OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid).map_err(|_| {
+                tr(
+                    "нет доступа (процесс защищён системой)",
+                    "access denied (process is protected by the system)",
+                )
+                .to_owned()
+            })?;
         let result = TerminateProcess(handle, 1);
         if result.is_ok() {
             // Немного ждём, чтобы процесс успел исчезнуть из списка.

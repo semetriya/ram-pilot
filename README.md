@@ -62,7 +62,7 @@
 
 > При запуске Windows попросит права администратора: без них нельзя очистить standby-кэш. exe пока не подписан, поэтому SmartScreen может написать «Неизвестный издатель» — если не доверяешь готовому файлу, собери его сам из исходников.
 
-Собрать из исходников (нужен Rust 1.95+, а для установщика — [Inno Setup 6](https://jrsoftware.org/isdl.php)):
+Собрать из исходников (нужен Rust 1.95+, а для установщика — [Inno Setup 6.3+](https://jrsoftware.org/isdl.php)):
 
 ```bash
 git clone https://github.com/semetriya/ram-pilot.git

@@ -28,8 +28,8 @@ use crate::i18n::{self, Language, tr};
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/semetriya/ram-pilot/releases/latest";
-/// `WINHTTP_HEADER_NAME_BY_INDEX` из winhttp.h.
-const HEADER_NAME_BY_INDEX: PCWSTR = PCWSTR(-1isize as *const u16);
+/// `WINHTTP_HEADER_NAME_BY_INDEX` из winhttp.h (это `NULL`).
+const HEADER_NAME_BY_INDEX: PCWSTR = PCWSTR::null();
 /// Не показывать окно консоли у `tar.exe` / `powershell.exe`.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -138,6 +138,28 @@ fn run_update(tx: &Sender<UpdateEvent>, ctx: &eframe::egui::Context) {
             .to_owned(),
             detail,
         });
+    }
+    if let Some(expected) = info.size {
+        let actual = std::fs::metadata(&archive).map(|meta| meta.len()).ok();
+        if actual != Some(expected) {
+            let actual = actual.unwrap_or(0);
+            let detail = match i18n::current() {
+                Language::Ru => format!(
+                    "Размер скачанного файла не совпадает с ожидаемым: {actual} из {expected} байт."
+                ),
+                Language::En => format!(
+                    "The downloaded file size does not match: {actual} of {expected} bytes."
+                ),
+            };
+            return send(UpdateEvent::Failed {
+                title: tr(
+                    "Не удалось скачать обновление",
+                    "Could not download the update",
+                )
+                .to_owned(),
+                detail,
+            });
+        }
     }
 
     send(UpdateEvent::Installing {
@@ -330,9 +352,9 @@ fn ps_quote(value: &str) -> String {
     value.replace('\'', "''")
 }
 
-/// Найти в распакованной папке `ram-pilot.exe` (или хотя бы другой exe).
+/// Найти в распакованной папке именно `ram-pilot.exe`. Чужие exe из архива
+/// (установщик, хелпер) не берём, даже если своего exe в архиве нет.
 fn find_update_exe(dir: &Path) -> Option<PathBuf> {
-    let mut fallback = None;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&current) else {
@@ -348,12 +370,9 @@ fn find_update_exe(dir: &Path) -> Option<PathBuf> {
             if name == "ram-pilot.exe" {
                 return Some(path);
             }
-            if name.ends_with(".exe") && fallback.is_none() {
-                fallback = Some(path);
-            }
         }
     }
-    fallback
+    None
 }
 
 fn verify_pe(path: &Path) -> Result<(), String> {
@@ -435,7 +454,9 @@ pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
     let Some(asset) = release
         .assets
         .iter()
-        .find(|asset| is_windows_asset(&asset.name))
+        .filter_map(|asset| windows_asset_rank(&asset.name).map(|rank| (rank, asset)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, asset)| asset)
     else {
         return Err(match i18n::current() {
             Language::Ru => format!("В релизе v{version} нет файла для Windows."),
@@ -450,9 +471,25 @@ pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
     }))
 }
 
-fn is_windows_asset(name: &str) -> bool {
+/// Насколько файл релиза подходит для автообновления (меньше — лучше).
+/// Берём портативный zip под x64; установщик, arm64 и прочие exe пропускаем.
+fn windows_asset_rank(name: &str) -> Option<(u8, u8)> {
     let lower = name.to_ascii_lowercase();
-    lower.contains("windows") && (lower.ends_with(".zip") || lower.ends_with(".exe"))
+    let archive = lower.ends_with(".zip");
+    let exe = lower.ends_with(".exe");
+    if !archive && !exe {
+        return None;
+    }
+    if !(lower.contains("windows") || lower.contains("win64") || lower.contains("x64")) {
+        return None;
+    }
+    if lower.contains("setup") || lower.contains("installer") || lower.contains("arm64") {
+        return None;
+    }
+    Some((
+        if archive { 0 } else { 1 },
+        if lower.contains("x64") { 0 } else { 1 },
+    ))
 }
 
 /// Номера версий: `0.10.0` новее `0.9.9`; суффиксы вроде `-beta` отбрасываем.
@@ -880,5 +917,32 @@ mod tests {
         assert!(verify_pe(&fake).is_err());
         assert!(prepare_update(&dir.join("nope.zip"), "a.zip", &dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_exe_must_be_named_ram_pilot() {
+        let dir = std::env::temp_dir().join("ram-pilot-update-exe-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("helper.exe"), b"x").unwrap();
+        assert!(find_update_exe(&dir).is_none());
+        std::fs::write(dir.join("RAM-Pilot.exe"), b"x").unwrap();
+        assert_eq!(find_update_exe(&dir), Some(dir.join("RAM-Pilot.exe")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_asset_prefers_portable_zip() {
+        assert_eq!(
+            windows_asset_rank("ram-pilot-v0.4.0-windows-x64.zip"),
+            Some((0, 0))
+        );
+        assert_eq!(
+            windows_asset_rank("ram-pilot-v0.4.0-windows-x64.exe"),
+            Some((1, 0))
+        );
+        assert!(windows_asset_rank("ram-pilot-setup-0.4.0-windows-x64.exe").is_none());
+        assert!(windows_asset_rank("ram-pilot-v0.4.0-windows-arm64.zip").is_none());
+        assert!(windows_asset_rank("notes.txt").is_none());
     }
 }

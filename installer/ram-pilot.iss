@@ -1,6 +1,6 @@
 ﻿; Inno Setup script for RAM Pilot.
 ; Build: powershell -ExecutionPolicy Bypass -File installer\build.ps1
-; (requires Inno Setup 6: https://jrsoftware.org/isdl.php)
+; (requires Inno Setup 6.3+: https://jrsoftware.org/isdl.php)
 
 #ifndef AppVersion
   #define AppVersion "0.3.4"
@@ -66,6 +66,9 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "Умн�
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Запустить {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+Type: files; Name: "{app}\{#AppExe}.old"
 
 [Code]
 procedure StopRunningApp();

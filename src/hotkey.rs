@@ -4,7 +4,7 @@
 //! сменить сочетание на лету, main-поток будит его через `PostThreadMessageW`.
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP, WM_HOTKEY,
+    GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP, WM_HOTKEY, WM_QUIT,
 };
 
 use crate::i18n::Language;
@@ -274,6 +274,7 @@ pub struct HotkeyManager {
     thread_id: u32,
     results: Receiver<(Hotkey, bool)>,
     events: Receiver<()>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl HotkeyManager {
@@ -284,7 +285,7 @@ impl HotkeyManager {
         let (results, result_rx) = mpsc::channel::<(Hotkey, bool)>();
         let (events, event_rx) = mpsc::channel::<()>();
 
-        let _handle = thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("ram-pilot-hotkeys".to_owned())
             .spawn(move || worker(command_rx, id_tx, results, events, ctx))
             .ok()?;
@@ -295,6 +296,7 @@ impl HotkeyManager {
             thread_id,
             results: result_rx,
             events: event_rx,
+            worker: Some(worker),
         })
     }
 
@@ -316,6 +318,19 @@ impl HotkeyManager {
     /// Нажимал ли пользователь горячую клавишу с прошлой проверки.
     pub fn triggered(&self) -> bool {
         !drain(&self.events).is_empty()
+    }
+}
+
+impl Drop for HotkeyManager {
+    fn drop(&mut self) {
+        // Просим поток выйти из GetMessageW; перед выходом он снимает
+        // регистрацию горячей клавиши.
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

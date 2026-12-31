@@ -8,14 +8,13 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
-    WaitForSingleObject,
+    CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject,
 };
 use windows::core::PCWSTR;
 
@@ -27,6 +26,7 @@ pub struct SingleInstance {
     mutex: usize,
     event: usize,
     stop: Arc<AtomicBool>,
+    listener: Option<JoinHandle<()>>,
 }
 
 /// Занять место единственного экземпляра. `None` — RAM Pilot уже запущен:
@@ -43,56 +43,57 @@ fn acquire_named(mutex_name: &str, event_name: &str) -> Option<SingleInstance> {
     let mutex_wide = wide(mutex_name);
     let event_wide = wide(event_name);
 
+    // Событие создаём до мьютекса: иначе повторный запуск, попавший в окно
+    // между CreateMutexW и CreateEventW, не найдёт событие и не сможет
+    // показать окно первого экземпляра.
+    let event = unsafe { CreateEventW(None, false, false, PCWSTR(event_wide.as_ptr())) };
+    let Ok(event) = event else {
+        return None;
+    };
+
     let (mutex, last_error) = unsafe {
         let created = CreateMutexW(None, false, PCWSTR(mutex_wide.as_ptr()));
         (created, GetLastError())
     };
-    let mutex = mutex.ok()?;
-    if last_error == ERROR_ALREADY_EXISTS {
+    let Ok(mutex) = mutex else {
         unsafe {
-            let _ = CloseHandle(mutex);
+            let _ = CloseHandle(event);
         }
-        signal_show(&event_wide);
-        return None;
-    }
-
-    let event = unsafe { CreateEventW(None, false, false, PCWSTR(event_wide.as_ptr())) };
-    let Ok(event) = event else {
-        unsafe {
-            let _ = CloseHandle(mutex);
-        };
         return None;
     };
+    if last_error == ERROR_ALREADY_EXISTS {
+        // Будим уже работающий экземпляр через открытое событие и уходим.
+        unsafe {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(mutex);
+            let _ = CloseHandle(event);
+        }
+        return None;
+    }
 
     Some(SingleInstance {
         mutex: mutex.0 as usize,
         event: event.0 as usize,
         stop: Arc::new(AtomicBool::new(false)),
+        listener: None,
     })
-}
-
-/// Разбудить уже работающий экземпляр, чтобы он показал своё окно.
-fn signal_show(event_name: &[u16]) {
-    unsafe {
-        if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_name.as_ptr())) {
-            let _ = SetEvent(event);
-            let _ = CloseHandle(event);
-        }
-    }
 }
 
 impl SingleInstance {
     /// Слушать сигналы повторного запуска в фоне; `wake` будит интерфейс.
-    pub fn listen<F>(&self, wake: F) -> Receiver<()>
+    pub fn listen<F>(&mut self, wake: F) -> Receiver<()>
     where
         F: Fn() + Send + 'static,
     {
         let (tx, rx) = mpsc::channel();
         let event_addr = self.event;
         let stop = Arc::clone(&self.stop);
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             let event = HANDLE(event_addr as *mut c_void);
             loop {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let waited = unsafe { WaitForSingleObject(event, INFINITE) };
                 if stop.load(Ordering::Acquire) {
                     break;
@@ -103,16 +104,24 @@ impl SingleInstance {
                 wake();
             }
         });
+        self.listener = Some(handle);
         rx
     }
 }
 
 impl Drop for SingleInstance {
     fn drop(&mut self) {
-        // Будим свой поток-слушатель, чтобы он отпустил объект события до закрытия.
+        // Будим поток-слушатель, дожидаемся его выхода и только потом закрываем
+        // хэндлы: иначе Windows может переиспользовать номер хэндла под новое
+        // событие, пока старый поток ещё ждёт на нём.
         self.stop.store(true, Ordering::Release);
         unsafe {
             let _ = SetEvent(HANDLE(self.event as *mut c_void));
+        }
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+        unsafe {
             let _ = CloseHandle(HANDLE(self.event as *mut c_void));
             let _ = CloseHandle(HANDLE(self.mutex as *mut c_void));
         }
@@ -122,7 +131,7 @@ impl Drop for SingleInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
     use std::time::Duration;
 
     #[test]
@@ -133,7 +142,7 @@ mod tests {
         let mutex = format!("Local\\RAM-Pilot-Test-Mutex-{pid}-{id}");
         let event = format!("Local\\RAM-Pilot-Test-Event-{pid}-{id}");
 
-        let first = acquire_named(&mutex, &event).expect("first instance acquires");
+        let mut first = acquire_named(&mutex, &event).expect("first instance acquires");
         let rx = first.listen(|| {});
 
         assert!(
@@ -144,7 +153,7 @@ mod tests {
             .expect("first instance is woken by the second launch");
 
         drop(first);
-        let again =
+        let mut again =
             acquire_named(&mutex, &event).expect("new instance starts after the first exits");
         let rx = again.listen(|| {});
         assert!(

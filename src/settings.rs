@@ -3,8 +3,10 @@
 //! Если файла нет или он битый — берём значения по умолчанию. Новые поля
 //! в старых файлах тоже получают значения по умолчанию (`#[serde(default)]`).
 
+use std::io::Write;
 use std::path::PathBuf;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::hotkey::Hotkey;
@@ -86,21 +88,81 @@ pub fn load() -> Settings {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Settings::default();
     };
-    let mut settings: Settings = serde_json::from_str(&text).unwrap_or_default();
+    parse(&text)
+}
+
+/// Разбирает JSON по полям: одно битое или устаревшее поле получает значение
+/// по умолчанию, а остальные настройки сохраняются.
+fn parse(text: &str) -> Settings {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Settings::default();
+    };
+    let Settings {
+        language,
+        auto_clean,
+        auto_clean_above_percent,
+        always_on_top,
+        start_minimized,
+        confirm_clean,
+        transparent_background,
+        accent,
+        clean_hotkey: _,
+    } = Settings::default();
+    let map = &map;
+    let mut settings = Settings {
+        language: value_or(map, "language", language),
+        auto_clean: value_or(map, "auto_clean", auto_clean),
+        auto_clean_above_percent: value_or(
+            map,
+            "auto_clean_above_percent",
+            auto_clean_above_percent,
+        ),
+        always_on_top: value_or(map, "always_on_top", always_on_top),
+        start_minimized: value_or(map, "start_minimized", start_minimized),
+        confirm_clean: value_or(map, "confirm_clean", confirm_clean),
+        transparent_background: value_or(map, "transparent_background", transparent_background),
+        accent: value_or(map, "accent", accent),
+        clean_hotkey: map
+            .get("clean_hotkey")
+            .and_then(|value| serde_json::from_value::<Hotkey>(value.clone()).ok())
+            .unwrap_or(Hotkey::OFF),
+    };
     settings.clamp();
     settings
+}
+
+fn value_or<T: DeserializeOwned>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    default: T,
+) -> T {
+    map.get(name)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or(default)
 }
 
 pub fn save(settings: &Settings) {
     let Some(path) = path() else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dir);
+    let Ok(text) = serde_json::to_string_pretty(settings) else {
+        return;
+    };
+    // Пишем во временный файл рядом и переименовываем поверх: обрыв питания
+    // или падение посреди записи не оставят обрезанный settings.json.
+    let tmp = path.with_extension("json.tmp");
+    let written = std::fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    });
+    if written.is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        return;
     }
-    if let Ok(text) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(path, text);
-    }
+    let _ = std::fs::remove_file(&tmp);
 }
 
 #[cfg(test)]
@@ -182,6 +244,18 @@ mod tests {
         assert!(s.auto_clean);
         assert!(s.always_on_top);
         assert_eq!(s.clean_hotkey, Hotkey::OFF);
+    }
+
+    #[test]
+    fn one_bad_field_keeps_the_rest() {
+        let s = parse(
+            r#"{"language": "de", "always_on_top": true, "auto_clean_above_percent": 200, "accent": [1, 2], "confirm_clean": true}"#,
+        );
+        assert!(s.always_on_top);
+        assert!(s.confirm_clean);
+        assert_eq!(s.language, Language::En);
+        assert_eq!(s.auto_clean_above_percent, Settings::MAX_PERCENT);
+        assert_eq!(s.accent, theme::DEFAULT);
     }
 
     #[test]

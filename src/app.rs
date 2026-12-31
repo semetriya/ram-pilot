@@ -175,7 +175,7 @@ pub struct RamPilotApp {
 }
 
 impl RamPilotApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, single: SingleInstance) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut single: SingleInstance) -> Self {
         let ctx = &cc.egui_ctx;
         update::cleanup_leftovers();
 
@@ -350,7 +350,7 @@ impl RamPilotApp {
         if self.single.is_some() {
             return;
         }
-        let Some(single) = single_instance::acquire() else {
+        let Some(mut single) = single_instance::acquire() else {
             // Мьютекс уже занял другой запущенный экземпляр — уступаем ему.
             self.exit_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -553,6 +553,13 @@ impl RamPilotApp {
         if !self.hotkey_recording {
             return;
         }
+        // Пишем сочетание, только пока окно на виду, в фокусе и открыта вкладка
+        // «Настройки»: иначе нажатия в других программах (Alt-Tab, Ctrl+C)
+        // стали бы глобальным хоткеем, а запись висела бы невидимой.
+        if !self.shown || self.page != Page::Settings || !ctx.input(|i| i.focused) {
+            self.cancel_hotkey_record();
+            return;
+        }
         let mut cancel = false;
         let mut chosen = None;
         let mut plain_key = false;
@@ -680,6 +687,7 @@ impl RamPilotApp {
                 }
                 UpdateEvent::Installing { version } => {
                     self.update = UpdateState::Installing { version };
+                    self.update_modal = true;
                 }
                 UpdateEvent::Ready { version, exe } => {
                     // Новая версия запускается, пока эта копия ещё жива: отпускаем
@@ -744,9 +752,11 @@ impl RamPilotApp {
                 self.update_modal = true;
             } else {
                 self.update_rx = Some(rx);
+                // События сами будят интерфейс; редкий таймер — только страховка
+                // на случай, если фоновый поток завершится молча.
+                ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
-        ctx.request_repaint();
     }
 
     // ── Верхняя строка: иконка и вкладки ─────────────────────────────
@@ -955,32 +965,43 @@ impl RamPilotApp {
                         .skip(range.start)
                         .take(range.len());
                     for process in rows {
-                        let (rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(table_w, ROW_HEIGHT),
-                            egui::Sense::click(),
-                        );
-                        if resp.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(3), SURFACE);
-                        }
-                        resp.context_menu(|ui| {
-                            if ui.button(tr("Завершить процесс", "End process")).clicked()
-                            {
-                                terminate = Some((process.pid, process.name.clone()));
-                                ui.close();
+                        // ID строки привязан к PID, а не к позиции в списке:
+                        // иначе после пересортировки/прокрутки открытое контекстное
+                        // меню «Завершить процесс» указывало бы на чужой процесс.
+                        ui.push_id(process.pid, |ui| {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(table_w, ROW_HEIGHT),
+                                egui::Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(3), SURFACE);
                             }
-                        });
-                        let mut row = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(rect)
-                                .layout(Layout::left_to_right(Align::Center)),
-                        );
-                        row.spacing_mut().item_spacing.x = col_gap;
-                        cell(&mut row, name_w, ROW_HEIGHT, Align::LEFT, |ui| {
-                            ui.add(egui::Label::new(text(&process.name, 11.5, TEXT)).truncate());
-                        });
-                        cell(&mut row, mem_w, ROW_HEIGHT, Align::RIGHT, |ui| {
-                            ui.label(semi(fmt_bytes(language, process.working_set), 11.0, TEXT));
+                            resp.context_menu(|ui| {
+                                if ui.button(tr("Завершить процесс", "End process")).clicked()
+                                {
+                                    terminate = Some((process.pid, process.name.clone()));
+                                    ui.close();
+                                }
+                            });
+                            let mut row = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            row.spacing_mut().item_spacing.x = col_gap;
+                            cell(&mut row, name_w, ROW_HEIGHT, Align::LEFT, |ui| {
+                                ui.add(
+                                    egui::Label::new(text(&process.name, 11.5, TEXT)).truncate(),
+                                );
+                            });
+                            cell(&mut row, mem_w, ROW_HEIGHT, Align::RIGHT, |ui| {
+                                ui.label(semi(
+                                    fmt_bytes(language, process.working_set),
+                                    11.0,
+                                    TEXT,
+                                ));
+                            });
                         });
                     }
                 });
@@ -1722,7 +1743,7 @@ impl RamPilotApp {
                 }
             });
 
-        if close || response.should_close() {
+        if close || (response.should_close() && !self.update.busy()) {
             self.update_modal = false;
             if !self.update.busy() {
                 self.update = UpdateState::Idle;
